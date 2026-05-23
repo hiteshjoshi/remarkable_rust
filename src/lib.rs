@@ -32,6 +32,7 @@ pub mod logging;
 pub mod markdown;
 pub mod notebook;
 pub mod raster;
+pub mod render;
 pub mod retry;
 pub mod skills;
 pub mod source;
