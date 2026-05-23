@@ -144,17 +144,21 @@ impl<'a> SceneGraph<'a> {
     }
 }
 
-/// Vertical advance (scene-units) for a paragraph of the given style.
-/// Numbers match rmscene's empirical `LINE_HEIGHTS` table.
+/// Vertical advance (scene-units) per visual line of typed text. Per
+/// paragraph style. Tuned against rM web's server-rendered PNG so that
+/// stroke anchors land at the correct on-page Y (the constants are
+/// what align "We have to" and "to" — written above the title — onto
+/// the same slanted line). rmscene's published numbers (150/70/35)
+/// were close but slightly compressed for Paper Pro firmware.
 fn line_height_for(style: ParagraphStyle) -> f32 {
     match style {
-        ParagraphStyle::Heading => 150.0,
+        ParagraphStyle::Heading => 180.0,
         ParagraphStyle::Bullet
         | ParagraphStyle::Bullet2
         | ParagraphStyle::Checkbox
-        | ParagraphStyle::CheckboxChecked => 35.0,
+        | ParagraphStyle::CheckboxChecked => 42.0,
         // Plain, Bold, Basic, and anything else: standard line height.
-        _ => 70.0,
+        _ => 85.0,
     }
 }
 
