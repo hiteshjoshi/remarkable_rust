@@ -201,9 +201,19 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
     // drives word-wrap math in the next pass.
     let mut paragraphs: Vec<(ParagraphStyle, usize)> = Vec::new();
 
-    let mut current_paragraph_style = ParagraphStyle::Plain;
+    // Each paragraph's style is looked up independently. The CRDT
+    // sentinel (0, 0) keys paragraph 0; subsequent paragraphs key on
+    // their first character's CrdtId. Paragraphs with no entry in the
+    // map are Plain — rM's editor doesn't store a style row for
+    // unstyled body text, so absence == Plain (NOT "inherit from the
+    // previous paragraph", which would push every paragraph below a
+    // heading to also be heading-sized).
+    let mut current_paragraph_style = styles
+        .get(&CrdtId::ZERO)
+        .copied()
+        .unwrap_or(ParagraphStyle::Plain);
     let mut current_paragraph_chars = 0usize;
-    let mut next_char_starts_paragraph = true;
+    let mut next_char_starts_paragraph = false; // first paragraph already initialized
 
     for item in ordered {
         let text = match &item.value {
@@ -216,9 +226,14 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
                 part2: item.item_id.part2 + offset as u64,
             };
             if next_char_starts_paragraph {
-                if let Some(s) = styles.get(&id) {
-                    current_paragraph_style = *s;
-                }
+                // Reset to Plain first, then override only if this
+                // paragraph has an explicit style entry. Without the
+                // reset, a Heading-styled paragraph 0 would propagate
+                // its style to every paragraph below it.
+                current_paragraph_style = styles
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(ParagraphStyle::Plain);
                 next_char_starts_paragraph = false;
             }
             char_to_paragraph.push((id, paragraphs.len()));
@@ -235,17 +250,18 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
         paragraphs.push((current_paragraph_style, current_paragraph_chars));
     }
 
-    // Second pass: compute each paragraph's top-Y position, accounting
-    // for word-wrap. A 200-character paragraph at ~50 chars/line takes
-    // 4 visual lines, not 1 — that's what the device's renderer does
-    // and what makes the on-page baselines line up with handwriting
-    // anchored to characters deeper into the paragraph.
-    let width = if rt.width > 0.0 { rt.width } else { 740.0 };
+    // Second pass: compute each paragraph's top-Y position. rmscene's
+    // canonical algorithm advances ypos by exactly one `line_height`
+    // per paragraph — *not* per visual wrap line. The device's anchor
+    // calculation operates on logical paragraph indices, not rendered
+    // heights. Strokes anchored to a wrapped paragraph all share the
+    // paragraph's single top-Y; their on-page positions are then
+    // determined by their own (x, y) within the group.
+    let _width = if rt.width > 0.0 { rt.width } else { 740.0 };
     let mut paragraph_y: Vec<f32> = Vec::with_capacity(paragraphs.len());
-    for &(style, n_chars) in &paragraphs {
+    for &(style, _n_chars) in &paragraphs {
         paragraph_y.push(ypos);
-        let lines = visual_lines_for(style, n_chars, width);
-        ypos += line_height_for(style) * lines as f32;
+        ypos += line_height_for(style);
     }
 
     // Third pass: map each character's CrdtId to its paragraph's Y.

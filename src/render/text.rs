@@ -242,8 +242,17 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
 
     let mut flat = String::new();
     let mut style_ranges: Vec<(usize, ParagraphStyle)> = Vec::new();
-    let mut current_style = ParagraphStyle::Plain;
-    let mut new_paragraph = true;
+    // Paragraph 0's style lives at the CRDT sentinel key (0, 0) —
+    // see comment in render::scene::anchor_positions_from_text. Picking
+    // it up here is what makes the title render as Heading.
+    let mut current_style = styles
+        .get(&crate::v6::stream::CrdtId::ZERO)
+        .copied()
+        .unwrap_or(ParagraphStyle::Plain);
+    let mut new_paragraph = false; // first paragraph already initialized
+    // Seed the style range for paragraph 0 at byte offset 0 so the
+    // peek-and-advance loop below picks it up before we see any chars.
+    style_ranges.push((0, current_style));
 
     for item in &ordered {
         let text = match &item.value {
@@ -256,9 +265,13 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
                     part1: item.item_id.part1,
                     part2: item.item_id.part2 + offset as u64,
                 };
-                if let Some(s) = styles.get(&id) {
-                    current_style = *s;
-                }
+                // Reset to Plain and override only if styled — same
+                // reasoning as in render::scene. Absent map entry
+                // means Plain, not "inherit from above paragraph."
+                current_style = styles
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(ParagraphStyle::Plain);
                 style_ranges.push((flat.len(), current_style));
                 new_paragraph = false;
             }
