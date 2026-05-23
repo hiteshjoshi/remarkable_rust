@@ -141,6 +141,22 @@ impl TaggedWriter {
         })
     }
 
+    pub fn write_lww_float(&mut self, index: u32, lww: LwwValue<f32>) -> Result<()> {
+        self.write_subblock(index, |w| {
+            w.write_id(1, lww.timestamp);
+            w.write_f32_tagged(2, lww.value);
+            Ok(())
+        })
+    }
+
+    pub fn write_lww_string(&mut self, index: u32, lww: &LwwValue<String>) -> Result<()> {
+        self.write_subblock(index, |w| {
+            w.write_id(1, lww.timestamp);
+            w.write_string(2, &lww.value)?;
+            Ok(())
+        })
+    }
+
     pub fn write_int_pair(&mut self, index: u32, pair: (u32, u32)) -> Result<()> {
         self.write_subblock(index, |w| {
             w.write_u32(pair.0);

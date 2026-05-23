@@ -7,6 +7,8 @@
 
 use crate::v6::blocks::{Block, Line};
 
+use super::scene::SceneGraph;
+
 /// Axis-aligned bounding box in rM scene-unit coordinates.
 ///
 /// Y-down (so `y_max > y_min` means "lower on the page is larger Y" —
@@ -83,15 +85,18 @@ impl Bbox {
         self.y_max += padding;
     }
 
-    /// Compute the bbox of every live (non-tombstoned) line in `blocks`.
-    /// Returns an empty bbox if no strokes are present.
+    /// Compute the bbox of every live (non-tombstoned) line in `blocks`,
+    /// taking each stroke's group anchor offset into account so the box
+    /// reflects on-page geometry, not raw scene-unit deltas.
     pub fn from_blocks(blocks: &[Block]) -> Self {
+        let scene = SceneGraph::from_blocks(blocks);
         let mut bb = Self::empty();
         for b in blocks {
             if let Block::SceneLineItem(s) = b {
                 if let Some(line) = &s.line {
+                    let (dx, dy) = scene.stroke_offset(s.parent_id);
                     for p in &line.points {
-                        bb.expand_with(p.x, p.y);
+                        bb.expand_with(p.x + dx, p.y + dy);
                     }
                 }
             }

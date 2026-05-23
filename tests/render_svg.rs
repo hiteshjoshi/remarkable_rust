@@ -52,9 +52,13 @@ fn renders_single_polyline_per_live_stroke() {
 }
 
 #[test]
-fn viewbox_encloses_every_stroke_point() {
+fn tight_viewbox_encloses_every_stroke_point() {
     let blocks = parse("Color_and_tool_v3.14.4.rm");
-    let svg = to_svg(&blocks, &SvgOptions::default());
+    // Switch to tight viewport — page mode uses fixed rM2 page dims
+    // which always enclose the strokes by construction; the real
+    // invariant we care about is that the *content-fitting* mode
+    // doesn't crop strokes.
+    let svg = to_svg(&blocks, &SvgOptions::tight());
 
     let bb = Bbox::from_blocks(&blocks);
     assert!(!bb.is_empty(), "fixture should have strokes");
@@ -71,28 +75,14 @@ fn viewbox_encloses_every_stroke_point() {
     assert_eq!(parts.len(), 4, "viewBox should have 4 components");
     let (vx, vy, vw, vh) = (parts[0], parts[1], parts[2], parts[3]);
 
-    // The viewport encloses the live strokes' true bbox — plus padding,
-    // never less. Otherwise content gets clipped.
-    let opts = SvgOptions::default();
-    let pad = opts.padding;
-    assert!(
-        vx <= bb.x_min - pad + 1.0,
-        "viewBox x_min {vx} must enclose strokes' {bb_x_min} - pad {pad}",
-        bb_x_min = bb.x_min
-    );
-    assert!(
-        vy <= bb.y_min - pad + 1.0,
-        "viewBox y_min {vy} must enclose strokes' {bb_y_min} - pad {pad}",
-        bb_y_min = bb.y_min
-    );
-    assert!(
-        vx + vw >= bb.x_max + pad - 1.0,
-        "viewBox right edge must enclose strokes",
-    );
-    assert!(
-        vy + vh >= bb.y_max + pad - 1.0,
-        "viewBox bottom edge must enclose strokes",
-    );
+    // Tight mode uses a fixed 40 padding; viewport must enclose strokes
+    // by at least that much on every side. Tolerance of 1.0 absorbs
+    // float-formatting precision loss in the emitted strings.
+    let pad = 40.0_f32;
+    assert!(vx <= bb.x_min - pad + 1.0, "viewBox x_min too tight");
+    assert!(vy <= bb.y_min - pad + 1.0, "viewBox y_min too tight");
+    assert!(vx + vw >= bb.x_max + pad - 1.0, "viewBox right too tight");
+    assert!(vy + vh >= bb.y_max + pad - 1.0, "viewBox bottom too tight");
 }
 
 #[test]

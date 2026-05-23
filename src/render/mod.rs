@@ -29,7 +29,10 @@
 //! when the use case demands it.
 
 pub mod bbox;
+pub mod scene;
 pub mod svg;
+pub mod text;
 
 pub use bbox::Bbox;
+pub use scene::SceneGraph;
 pub use svg::{to_svg, SvgOptions};

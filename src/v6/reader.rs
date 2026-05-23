@@ -232,6 +232,37 @@ impl<'a> TaggedReader<'a> {
         })
     }
 
+    pub fn read_lww_float(&mut self, index: u32) -> Result<LwwValue<f32>> {
+        self.read_subblock(index, |r| {
+            let timestamp = r.read_id(1)?;
+            let value = r.read_f32(2)?;
+            Ok(LwwValue { timestamp, value })
+        })
+    }
+
+    /// LWW-wrapped UTF-8 string. Inner layout: tag-1 CrdtId timestamp,
+    /// tag-2 subblock containing `varuint len + u8 is_ascii + bytes`.
+    /// `is_ascii=1` is the only flag observed in real on-device files.
+    pub fn read_lww_string(&mut self, index: u32) -> Result<LwwValue<String>> {
+        self.read_subblock(index, |r| {
+            let timestamp = r.read_id(1)?;
+            // Tag 2 is itself a subblock holding the string body.
+            let value = r.read_subblock(2, |s| {
+                let len = s.stream.read_varuint()? as usize;
+                let is_ascii = s.stream.read_u8()?;
+                if is_ascii != 1 {
+                    return Err(Error::V6Format(format!(
+                        "lww string is_ascii flag expected 1, got {is_ascii}"
+                    )));
+                }
+                let bytes = s.stream.read_bytes(len)?;
+                String::from_utf8(bytes.to_vec())
+                    .map_err(|e| Error::V6Format(format!("invalid utf-8 in lww string: {e}")))
+            })?;
+            Ok(LwwValue { timestamp, value })
+        })
+    }
+
     pub fn read_int_pair(&mut self, index: u32) -> Result<(u32, u32)> {
         self.read_subblock(index, |r| {
             let a = r.stream.read_u32()?;

@@ -14,33 +14,87 @@
 use std::fmt::Write;
 
 use super::bbox::Bbox;
-use crate::v6::blocks::{Block, Line};
+use super::scene::SceneGraph;
+use crate::v6::blocks::{Block, Line, SceneLineItemBlock};
 
 /// Tweakable knobs for SVG emission. The defaults give output that's
 /// roughly recognizable next to a screenshot of the tablet.
+/// rM2 native scene-unit dimensions. Coordinate origin in the file is
+/// centered horizontally on x=0 (so `x` ranges `[-WIDTH/2, +WIDTH/2]`)
+/// and vertical 0 at the top. These are the canonical numbers rmscene
+/// and rmc use as their reference page.
+pub const RM2_WIDTH: f32 = 1404.0;
+pub const RM2_HEIGHT: f32 = 1872.0;
+
+/// rM Paper Pro native dimensions (larger drawable area than rM2).
+/// Strokes from a Paper Pro device still use centered-X coords, so the
+/// only thing that changes vs rM2 is the page rectangle.
+pub const PAPER_PRO_WIDTH: f32 = 1620.0;
+pub const PAPER_PRO_HEIGHT: f32 = 2160.0;
+
+/// How to size the SVG viewport relative to the page.
+#[derive(Debug, Clone, Copy)]
+pub enum Viewport {
+    /// Render onto a full page rectangle at native rM scene-units.
+    /// Stroke positions land at their true page coordinates — this is
+    /// what makes a sparse annotation actually look sparse on the page,
+    /// instead of being zoomed to fill the whole viewport. The (width,
+    /// height) are the page dims in scene-units. Defaults to rM2.
+    Page { width: f32, height: f32 },
+    /// Crop the viewport tightly around the strokes' bounding box,
+    /// plus `padding` scene-units of margin. Useful when feeding the
+    /// SVG to OCR (no point shipping mostly-empty pixels) or when a
+    /// single small annotation is all the user cares about.
+    Tight { padding: f32 },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SvgOptions {
-    /// Scene-unit padding around the content bounding box. Default `40`.
-    pub padding: f32,
+    /// How big to make the viewport — full-page (default) or crop.
+    pub viewport: Viewport,
     /// Default stroke width in scene-units when the pen lookup doesn't
     /// know any better. Default `2.0`.
     pub default_stroke_width: f32,
     /// Background fill (`"white"`, `"none"`, `"#fafafa"` etc.). Default
     /// `"white"` so OCR vision models see normal page contrast.
     pub background: &'static str,
-    /// Minimum viewport size in scene-units along each axis. Pages with
-    /// only a few strokes can otherwise produce a tiny viewport that's
-    /// hard to read on a screen. Default `300.0`.
-    pub min_viewport: f32,
 }
 
 impl Default for SvgOptions {
     fn default() -> Self {
+        // Paper Pro is the current shipping default device — and its
+        // 1620×2160 drawable area is a strict superset of rM2, so this
+        // default is "render everything, clip nothing." Callers
+        // explicitly targeting older rM2 docs should use
+        // `SvgOptions::rm2()` instead.
         Self {
-            padding: 40.0,
+            viewport: Viewport::Page {
+                width: PAPER_PRO_WIDTH,
+                height: PAPER_PRO_HEIGHT,
+            },
             default_stroke_width: 2.0,
             background: "white",
-            min_viewport: 300.0,
+        }
+    }
+}
+
+impl SvgOptions {
+    /// Convenience: full rM2 page viewport (1404 × 1872).
+    pub fn rm2() -> Self {
+        Self {
+            viewport: Viewport::Page {
+                width: RM2_WIDTH,
+                height: RM2_HEIGHT,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Convenience: crop tightly around strokes.
+    pub fn tight() -> Self {
+        Self {
+            viewport: Viewport::Tight { padding: 40.0 },
+            ..Self::default()
         }
     }
 }
@@ -51,33 +105,56 @@ impl Default for SvgOptions {
 /// [`SvgOptions::padding`], so the resulting SVG fits content
 /// regardless of where on rM's infinite canvas the user drew.
 pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
-    let lines = live_lines(blocks);
-    let mut bb = Bbox::from_blocks(blocks);
-    if bb.is_empty() {
-        // Blank page — render a 1×1 placeholder so callers don't fault
-        // on empty input. Rare in practice.
-        bb.expand_with(0.0, 0.0);
-        bb.expand_with(1.0, 1.0);
-    }
-    bb.pad(opts.padding);
+    let scene = SceneGraph::from_blocks(blocks);
+    let live = live_line_items(blocks);
 
-    // Enforce minimum viewport so a sparsely-drawn page doesn't zoom to
-    // tiny illegible content.
-    let cx = (bb.x_min + bb.x_max) * 0.5;
-    let cy = (bb.y_min + bb.y_max) * 0.5;
-    if bb.width() < opts.min_viewport {
-        bb.x_min = cx - opts.min_viewport * 0.5;
-        bb.x_max = cx + opts.min_viewport * 0.5;
-    }
-    if bb.height() < opts.min_viewport {
-        bb.y_min = cy - opts.min_viewport * 0.5;
-        bb.y_max = cy + opts.min_viewport * 0.5;
-    }
+    // Pick the viewport. Page mode mirrors how rmc/rmscene render —
+    // strokes land at their true page positions, so the resulting SVG
+    // matches what the user sees on the tablet. Tight mode crops to
+    // content, useful for OCR-only consumers.
+    let (vb_x, vb_y, vb_w, vb_h) = match opts.viewport {
+        Viewport::Page { width, height } => {
+            // The .rm format uses x-centered coords (x ∈ [-W/2, +W/2])
+            // with y starting at 0 going downward. Start from the page
+            // rectangle, then expand if any stroke sits outside it —
+            // rM lets you write right up to the edge and slightly past
+            // (the anchor-based position model can land strokes just
+            // outside the page boundary). Clipping those off looks like
+            // the renderer "lost" the user's content.
+            let mut x_min = -width * 0.5;
+            let mut y_min = 0.0_f32;
+            let mut x_max = width * 0.5;
+            let mut y_max = height;
+            let bb = Bbox::from_blocks(blocks);
+            if !bb.is_empty() {
+                x_min = x_min.min(bb.x_min - 8.0);
+                y_min = y_min.min(bb.y_min - 8.0);
+                x_max = x_max.max(bb.x_max + 8.0);
+                y_max = y_max.max(bb.y_max + 8.0);
+            }
+            (x_min, y_min, x_max - x_min, y_max - y_min)
+        }
+        Viewport::Tight { padding } => {
+            let mut bb = Bbox::from_blocks(blocks);
+            if bb.is_empty() {
+                bb.expand_with(0.0, 0.0);
+                bb.expand_with(1.0, 1.0);
+            }
+            bb.pad(padding);
+            (bb.x_min, bb.y_min, bb.width(), bb.height())
+        }
+    };
+    let width = vb_w;
+    let height = vb_h;
+    // Repackage as a Bbox for the rect+background emission below.
+    let bb = Bbox {
+        x_min: vb_x,
+        y_min: vb_y,
+        x_max: vb_x + vb_w,
+        y_max: vb_y + vb_h,
+    };
 
-    let width = bb.width();
-    let height = bb.height();
-
-    let mut out = String::with_capacity(estimate_capacity(&lines));
+    let mut out = String::with_capacity(estimate_capacity(&live));
     let _ = writeln!(
         out,
         r#"<?xml version="1.0" encoding="UTF-8"?>"#
@@ -94,13 +171,24 @@ pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
             bb.x_min, bb.y_min, width, height, opts.background,
         );
     }
+    // Typed-text layer comes first so strokes overpaint it (matches
+    // how the device renders: ink sits on top of typed content).
+    for b in blocks {
+        if let Block::RootText(rt) = b {
+            out.push_str(&super::text::render_typed_text(rt));
+            break; // only one RootText per page
+        }
+    }
+
     let _ = writeln!(
         out,
         r#"  <g fill="none" stroke-linecap="round" stroke-linejoin="round">"#
     );
 
-    for line in &lines {
-        write_stroke(&mut out, line, opts);
+    for s in &live {
+        let line = s.line.as_ref().expect("filtered to live by live_line_items");
+        let (dx, dy) = scene.stroke_offset(s.parent_id);
+        write_stroke(&mut out, line, dx, dy, opts);
     }
 
     let _ = writeln!(out, "  </g>");
@@ -108,17 +196,17 @@ pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
     out
 }
 
-fn live_lines(blocks: &[Block]) -> Vec<&Line> {
+fn live_line_items(blocks: &[Block]) -> Vec<&SceneLineItemBlock> {
     blocks
         .iter()
         .filter_map(|b| match b {
-            Block::SceneLineItem(s) => s.line.as_ref(),
+            Block::SceneLineItem(s) if s.line.is_some() => Some(s),
             _ => None,
         })
         .collect()
 }
 
-fn write_stroke(out: &mut String, line: &Line, opts: &SvgOptions) {
+fn write_stroke(out: &mut String, line: &Line, dx: f32, dy: f32, opts: &SvgOptions) {
     if line.points.is_empty() {
         return;
     }
@@ -132,7 +220,7 @@ fn write_stroke(out: &mut String, line: &Line, opts: &SvgOptions) {
         if i > 0 {
             out.push(' ');
         }
-        let _ = write!(out, "{:.3},{:.3}", p.x, p.y);
+        let _ = write!(out, "{:.3},{:.3}", p.x + dx, p.y + dy);
     }
     out.push_str(r#""/>"#);
     out.push('\n');
@@ -202,12 +290,12 @@ fn pen_width(line: &Line, opts: &SvgOptions) -> f32 {
     base * line.thickness_scale.max(0.1) as f32
 }
 
-fn estimate_capacity(lines: &[&Line]) -> usize {
+fn estimate_capacity(items: &[&SceneLineItemBlock]) -> usize {
     // Rough — every point becomes ~16 chars in the polyline "x.xxx,y.yyy "
     // form, plus per-stroke wrapper ~80 chars, plus svg header overhead.
-    256 + lines
+    256 + items
         .iter()
-        .map(|l| 80 + l.points.len() * 16)
+        .map(|s| 80 + s.line.as_ref().map_or(0, |l| l.points.len() * 16))
         .sum::<usize>()
 }
 

@@ -32,9 +32,18 @@ pub enum Block {
     SceneInfo(SceneInfoBlock),
     RootText(RootTextBlock),
     /// 0x05 — A single stroke (handwritten line) inside the scene CRDT.
-    /// Wire format and decode logic land in a later commit; this variant
-    /// is the regression target the failing test asserts on.
     SceneLineItem(SceneLineItemBlock),
+    /// 0x02 — Group metadata: node_id + label + visibility + optional
+    /// anchor (where this group's strokes are positioned on the page).
+    /// Strokes whose `parent_id` matches a group's `node_id` get
+    /// translated by that group's anchor when rendered.
+    TreeNode(TreeNodeBlock),
+    /// 0x04 — Places a group as a child of another group. The block's
+    /// outer `parent_id` is the parent group's node_id; the inner
+    /// `child_id` (when present) is the nested child group. Walking
+    /// these edges reconstructs the scene tree for transform-stacking
+    /// during render.
+    SceneGroupItem(SceneGroupItemBlock),
     Raw {
         block_type: u8,
         min_version: u8,
@@ -52,6 +61,8 @@ impl Block {
             Block::SceneInfo(_) => 0x0D,
             Block::RootText(_) => 0x07,
             Block::SceneLineItem(_) => 0x05,
+            Block::TreeNode(_) => 0x02,
+            Block::SceneGroupItem(_) => 0x04,
             Block::Raw { block_type, .. } => *block_type,
         }
     }
@@ -65,6 +76,8 @@ impl Block {
             Block::SceneInfo(b) => (b.min_version, b.current_version),
             Block::RootText(b) => (b.min_version, b.current_version),
             Block::SceneLineItem(b) => (b.min_version, b.current_version),
+            Block::TreeNode(b) => (b.min_version, b.current_version),
+            Block::SceneGroupItem(b) => (b.min_version, b.current_version),
             Block::Raw {
                 min_version,
                 current_version,
@@ -84,6 +97,8 @@ impl Block {
             0x0D => Block::SceneInfo(SceneInfoBlock::from_stream(reader, &frame)?),
             0x07 => Block::RootText(RootTextBlock::from_stream(reader, &frame)?),
             0x05 => Block::SceneLineItem(SceneLineItemBlock::from_stream(reader, &frame)?),
+            0x02 => Block::TreeNode(TreeNodeBlock::from_stream(reader, &frame)?),
+            0x04 => Block::SceneGroupItem(SceneGroupItemBlock::from_stream(reader, &frame)?),
             _ => {
                 let bytes = reader
                     .stream
@@ -121,6 +136,8 @@ impl Block {
             Block::SceneInfo(b) => Some(&mut b.extra_data),
             Block::RootText(b) => Some(&mut b.extra_data),
             Block::SceneLineItem(b) => Some(&mut b.extra_data),
+            Block::TreeNode(b) => Some(&mut b.extra_data),
+            Block::SceneGroupItem(b) => Some(&mut b.extra_data),
             Block::Raw { .. } => None,
         }
     }
@@ -133,6 +150,8 @@ impl Block {
             Block::SceneInfo(b) => &b.extra_data,
             Block::RootText(b) => &b.extra_data,
             Block::SceneLineItem(b) => &b.extra_data,
+            Block::TreeNode(b) => &b.extra_data,
+            Block::SceneGroupItem(b) => &b.extra_data,
             Block::Raw { .. } => &[],
         }
     }
@@ -148,6 +167,8 @@ impl Block {
                 Block::SceneInfo(b) => b.write_payload(w)?,
                 Block::RootText(b) => b.write_payload(w)?,
                 Block::SceneLineItem(b) => b.write_payload(w)?,
+                Block::TreeNode(b) => b.write_payload(w)?,
+                Block::SceneGroupItem(b) => b.write_payload(w)?,
                 Block::Raw { payload, .. } => w.write_raw_slice(payload),
             }
             w.write_raw_slice(self.extra_data());
@@ -968,6 +989,196 @@ fn write_point(p: &Point, w: &mut TaggedWriter, version: u8) -> Result<()> {
         v => return Err(Error::V6Format(format!("unknown point version {v}"))),
     }
     Ok(())
+}
+
+// ---------- 0x02 TreeNodeBlock -------------------------------------------
+//
+// Carries a `Group` — the v6 scene's organizational primitive. A group has
+// a node_id, a label, a visibility flag, and optionally an anchor: where
+// the group's strokes are positioned on the page.
+//
+// A stroke (SceneLineItemBlock) whose `parent_id` matches a group's
+// `node_id` should be rendered translated by that group's anchor. Without
+// this, every stroke draws at its raw (x, y) coords — which is wrong:
+// strokes are stored relative to their anchor's page position. (Skipping
+// this is why my first stroke-only SVG render had everything piled on top
+// of itself.)
+//
+// Wire format:
+//   tag 1: node_id     CrdtId
+//   tag 2: label       LwwValue<String>
+//   tag 3: visible     LwwValue<bool>
+//   tag 7: anchor_id   LwwValue<CrdtId>  (optional)
+//   tag 8: anchor_type LwwValue<u8>      (optional)
+//   tag 9: anchor_threshold LwwValue<f32> (optional)
+//   tag 10: anchor_origin_x LwwValue<f32> (optional)
+//
+// All anchor fields are present together or all absent.
+
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub node_id: CrdtId,
+    pub label: LwwValue<String>,
+    pub visible: LwwValue<bool>,
+    pub anchor: Option<GroupAnchor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupAnchor {
+    pub id: LwwValue<CrdtId>,
+    pub kind: LwwValue<u8>,
+    pub threshold: LwwValue<f32>,
+    pub origin_x: LwwValue<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TreeNodeBlock {
+    pub min_version: u8,
+    pub current_version: u8,
+    pub group: Group,
+    pub extra_data: Vec<u8>,
+}
+
+impl TreeNodeBlock {
+    fn from_stream(r: &mut TaggedReader<'_>, frame: &BlockFrame) -> Result<Self> {
+        let node_id = r.read_id(1)?;
+        let label = r.read_lww_string(2)?;
+        let visible = r.read_lww_bool(3)?;
+        // Anchor block (tags 7–10) — only present when the group is
+        // anchored to a paragraph. Free-floating groups omit them.
+        let anchor = if r.bytes_remaining() > 0 && r.has_tag(7, TagType::Length4) {
+            let id = r.read_lww_id(7)?;
+            let kind = r.read_lww_byte(8)?;
+            let threshold = r.read_lww_float(9)?;
+            let origin_x = r.read_lww_float(10)?;
+            Some(GroupAnchor {
+                id,
+                kind,
+                threshold,
+                origin_x,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            min_version: frame.min_version,
+            current_version: frame.current_version,
+            group: Group {
+                node_id,
+                label,
+                visible,
+                anchor,
+            },
+            extra_data: Vec::new(),
+        })
+    }
+
+    fn write_payload(&self, w: &mut TaggedWriter) -> Result<()> {
+        let g = &self.group;
+        w.write_id(1, g.node_id);
+        w.write_lww_string(2, &g.label)?;
+        w.write_lww_bool(3, g.visible)?;
+        if let Some(a) = &g.anchor {
+            w.write_lww_id(7, a.id)?;
+            w.write_lww_byte(8, a.kind)?;
+            w.write_lww_float(9, a.threshold)?;
+            w.write_lww_float(10, a.origin_x)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------- 0x04 SceneGroupItemBlock -------------------------------------
+//
+// Places a group as a child of another group in the scene tree. Uses the
+// shared SceneItemBlock framing; the value subblock holds a single CrdtId
+// at tag 2 — the child group's node_id.
+//
+//   outer parent_id (tag 1): parent group's node_id
+//   value subblock (tag 6) + ITEM_TYPE 0x02:
+//     tag 2: child group's node_id
+//
+// A child group can have its own anchor; transforms compose as the tree
+// is walked downward at render time.
+
+#[derive(Debug, Clone)]
+pub struct SceneGroupItemBlock {
+    pub min_version: u8,
+    pub current_version: u8,
+    pub parent_id: CrdtId,
+    pub item_id: CrdtId,
+    pub left_id: CrdtId,
+    pub right_id: CrdtId,
+    pub deleted_length: u32,
+    /// `None` when the item is tombstoned. When `Some`, names the child
+    /// group node this item places under `parent_id`.
+    pub child_id: Option<CrdtId>,
+    /// Trailing bytes inside the value subblock we didn't decode — kept
+    /// for byte-equal round-trip across firmware versions.
+    pub extra_value_data: Vec<u8>,
+    pub extra_data: Vec<u8>,
+}
+
+impl SceneGroupItemBlock {
+    fn from_stream(r: &mut TaggedReader<'_>, frame: &BlockFrame) -> Result<Self> {
+        let parent_id = r.read_id(1)?;
+        let item_id = r.read_id(2)?;
+        let left_id = r.read_id(3)?;
+        let right_id = r.read_id(4)?;
+        let deleted_length = r.read_u32(5)?;
+
+        let (child_id, extra_value_data) = if r.has_subblock(6) {
+            r.read_subblock(6, |sub| {
+                let item_type = sub.stream.read_u8()?;
+                if item_type != 0x02 {
+                    return Err(Error::V6Format(format!(
+                        "SceneGroupItemBlock value subblock has item_type 0x{item_type:02X}, expected 0x02"
+                    )));
+                }
+                let id = sub.read_id(2)?;
+                let remaining = sub.bytes_remaining();
+                let extra = if remaining > 0 {
+                    sub.stream.read_bytes(remaining)?.to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok((Some(id), extra))
+            })?
+        } else {
+            (None, Vec::new())
+        };
+
+        Ok(Self {
+            min_version: frame.min_version,
+            current_version: frame.current_version,
+            parent_id,
+            item_id,
+            left_id,
+            right_id,
+            deleted_length,
+            child_id,
+            extra_value_data,
+            extra_data: Vec::new(),
+        })
+    }
+
+    fn write_payload(&self, w: &mut TaggedWriter) -> Result<()> {
+        w.write_id(1, self.parent_id);
+        w.write_id(2, self.item_id);
+        w.write_id(3, self.left_id);
+        w.write_id(4, self.right_id);
+        w.write_u32_tagged(5, self.deleted_length);
+        if let Some(child) = self.child_id {
+            w.write_subblock(6, |w| {
+                w.write_raw_u8(0x02);
+                w.write_id(2, child);
+                w.write_raw_slice(&self.extra_value_data);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
