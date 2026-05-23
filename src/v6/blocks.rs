@@ -31,6 +31,10 @@ pub enum Block {
     PageInfo(PageInfoBlock),
     SceneInfo(SceneInfoBlock),
     RootText(RootTextBlock),
+    /// 0x05 — A single stroke (handwritten line) inside the scene CRDT.
+    /// Wire format and decode logic land in a later commit; this variant
+    /// is the regression target the failing test asserts on.
+    SceneLineItem(SceneLineItemBlock),
     Raw {
         block_type: u8,
         min_version: u8,
@@ -47,6 +51,7 @@ impl Block {
             Block::PageInfo(_) => 0x0A,
             Block::SceneInfo(_) => 0x0D,
             Block::RootText(_) => 0x07,
+            Block::SceneLineItem(_) => 0x05,
             Block::Raw { block_type, .. } => *block_type,
         }
     }
@@ -59,6 +64,7 @@ impl Block {
             Block::PageInfo(b) => (b.min_version, b.current_version),
             Block::SceneInfo(b) => (b.min_version, b.current_version),
             Block::RootText(b) => (b.min_version, b.current_version),
+            Block::SceneLineItem(b) => (b.min_version, b.current_version),
             Block::Raw {
                 min_version,
                 current_version,
@@ -77,6 +83,7 @@ impl Block {
             0x0A => Block::PageInfo(PageInfoBlock::from_stream(reader, &frame)?),
             0x0D => Block::SceneInfo(SceneInfoBlock::from_stream(reader, &frame)?),
             0x07 => Block::RootText(RootTextBlock::from_stream(reader, &frame)?),
+            0x05 => Block::SceneLineItem(SceneLineItemBlock::from_stream(reader, &frame)?),
             _ => {
                 let bytes = reader
                     .stream
@@ -113,6 +120,7 @@ impl Block {
             Block::PageInfo(b) => Some(&mut b.extra_data),
             Block::SceneInfo(b) => Some(&mut b.extra_data),
             Block::RootText(b) => Some(&mut b.extra_data),
+            Block::SceneLineItem(b) => Some(&mut b.extra_data),
             Block::Raw { .. } => None,
         }
     }
@@ -124,6 +132,7 @@ impl Block {
             Block::PageInfo(b) => &b.extra_data,
             Block::SceneInfo(b) => &b.extra_data,
             Block::RootText(b) => &b.extra_data,
+            Block::SceneLineItem(b) => &b.extra_data,
             Block::Raw { .. } => &[],
         }
     }
@@ -138,6 +147,7 @@ impl Block {
                 Block::PageInfo(b) => b.write_payload(w)?,
                 Block::SceneInfo(b) => b.write_payload(w)?,
                 Block::RootText(b) => b.write_payload(w)?,
+                Block::SceneLineItem(b) => b.write_payload(w)?,
                 Block::Raw { payload, .. } => w.write_raw_slice(payload),
             }
             w.write_raw_slice(self.extra_data());
@@ -643,6 +653,113 @@ fn write_text_format(
         Ok(())
     })?;
     Ok(())
+}
+
+// ---------- 0x05 SceneLineItemBlock --------------------------------------
+//
+// A single handwritten stroke in the scene CRDT. Wire format (shared with
+// every SceneItemBlock variant):
+//
+//   tag 1: parent_id      CrdtId
+//   tag 2: item_id        CrdtId
+//   tag 3: left_id        CrdtId
+//   tag 4: right_id       CrdtId
+//   tag 5: deleted_length int (varuint via Byte4)
+//   tag 6: subblock       optional; absent when item is tombstoned
+//          inside: u8 item_type (== 0x03 for line) + line fields
+//
+// Line fields (inside the value subblock):
+//   tag 1: tool        u32
+//   tag 2: color       u32
+//   tag 3: thickness_scale f64
+//   tag 4: starting_length f32
+//   tag 5: points      subblock of Point records (length-prefixed)
+//   tag 6: timestamp   CrdtId
+//   tag 7: move_id     CrdtId  (optional, newer firmware)
+//   tag 8: color_rgba  u32     (optional, newer firmware)
+//
+// Decode logic lands in a follow-up commit; this struct exists now so the
+// failing test that drives implementation can compile and reference the
+// variant.
+//
+// References:
+//   - rmscene scene_stream.py:636 (SceneLineItemBlock)
+//   - rmscene scene_stream.py:465 (shared SceneItemBlock framing)
+
+#[derive(Debug, Clone)]
+pub struct SceneLineItemBlock {
+    pub min_version: u8,
+    pub current_version: u8,
+    pub parent_id: CrdtId,
+    pub item_id: CrdtId,
+    pub left_id: CrdtId,
+    pub right_id: CrdtId,
+    pub deleted_length: u32,
+    /// `None` when the item is tombstoned (no value subblock present).
+    pub line: Option<Line>,
+    /// Raw bytes of the original payload, preserved so re-encode produces
+    /// byte-identical output until the real decoder lands.
+    pub raw_payload: Vec<u8>,
+    /// Trailing bytes inside the block envelope not consumed by the typed
+    /// decoder. Unused for stroke blocks today but kept for symmetry with
+    /// the other typed variants.
+    pub extra_data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Line {
+    pub tool: u32,
+    pub color: u32,
+    pub thickness_scale: f64,
+    pub starting_length: f32,
+    pub points: Vec<Point>,
+    pub timestamp: CrdtId,
+    /// `None` on older firmware that didn't write the tag.
+    pub move_id: Option<CrdtId>,
+    /// Explicit RGBA color set in newer firmware (overrides `color` when present).
+    pub color_rgba: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+    pub speed: i32,
+    pub direction: i32,
+    pub width: i32,
+    pub pressure: i32,
+}
+
+impl SceneLineItemBlock {
+    /// First-commit placeholder: routes 0x05 through the existing Raw path
+    /// by reading the whole payload and stashing it. Returns a tombstoned
+    /// SceneLineItemBlock so the test sees the variant. Real tagged-field
+    /// decode lands next commit.
+    fn from_stream(_r: &mut TaggedReader<'_>, frame: &BlockFrame) -> Result<Self> {
+        // Deliberately do NOT consume the payload here — the outer
+        // `Block::read` loop captures any unread payload bytes as
+        // `extra_data`, which is what we want until the real decoder lands.
+        // raw_payload stays empty until we actually decode something.
+        Ok(Self {
+            min_version: frame.min_version,
+            current_version: frame.current_version,
+            parent_id: CrdtId::ZERO,
+            item_id: CrdtId::ZERO,
+            left_id: CrdtId::ZERO,
+            right_id: CrdtId::ZERO,
+            deleted_length: 0,
+            line: None,
+            raw_payload: Vec::new(),
+            extra_data: Vec::new(),
+        })
+    }
+
+    /// First-commit placeholder: write nothing — relies on `extra_data`
+    /// captured by `Block::read` to round-trip. Real encoder lands with
+    /// the real decoder.
+    fn write_payload(&self, _w: &mut TaggedWriter) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
