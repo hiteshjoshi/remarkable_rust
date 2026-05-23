@@ -153,11 +153,17 @@ impl<'a> SceneGraph<'a> {
 fn line_height_for(style: ParagraphStyle) -> f32 {
     match style {
         ParagraphStyle::Heading => 180.0,
+        // Bold section headers (e.g. "1. The Setup — What We Want")
+        // visually take more vertical space on the device than body
+        // paragraphs — tuned against rM web's served PNG so anchors
+        // for strokes deep in the document land at the same Y as their
+        // visual paragraph.
+        ParagraphStyle::Bold => 150.0,
         ParagraphStyle::Bullet
         | ParagraphStyle::Bullet2
         | ParagraphStyle::Checkbox
         | ParagraphStyle::CheckboxChecked => 42.0,
-        // Plain, Bold, Basic, and anything else: standard line height.
+        // Plain, Basic, and anything else: standard line height.
         _ => 85.0,
     }
 }
@@ -208,12 +214,18 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
     // unstyled body text, so absence == Plain (NOT "inherit from the
     // previous paragraph", which would push every paragraph below a
     // heading to also be heading-sized).
+    // Paragraph styles are keyed by the **`\n` CrdtId at the END of
+    // the previous paragraph** — not the start_id of the next one.
+    // Paragraph 0 uses the (0, 0) sentinel for the same reason: there's
+    // no `\n` preceding it. This matches what we observed in real
+    // .rmdoc files where the styles map's keys are all past the live
+    // text's character range — they're the trailing-newline CRDT
+    // identifiers from the corresponding paragraphs.
     let mut current_paragraph_style = styles
         .get(&CrdtId::ZERO)
         .copied()
         .unwrap_or(ParagraphStyle::Plain);
     let mut current_paragraph_chars = 0usize;
-    let mut next_char_starts_paragraph = false; // first paragraph already initialized
 
     for item in ordered {
         let text = match &item.value {
@@ -225,23 +237,18 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
                 part1: item.item_id.part1,
                 part2: item.item_id.part2 + offset as u64,
             };
-            if next_char_starts_paragraph {
-                // Reset to Plain first, then override only if this
-                // paragraph has an explicit style entry. Without the
-                // reset, a Heading-styled paragraph 0 would propagate
-                // its style to every paragraph below it.
-                current_paragraph_style = styles
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(ParagraphStyle::Plain);
-                next_char_starts_paragraph = false;
-            }
             char_to_paragraph.push((id, paragraphs.len()));
             current_paragraph_chars += 1;
             if ch == '\n' {
                 paragraphs.push((current_paragraph_style, current_paragraph_chars));
                 current_paragraph_chars = 0;
-                next_char_starts_paragraph = true;
+                // The \n CrdtId is the style key for the NEXT
+                // paragraph. Reset to Plain if not found so styles
+                // don't bleed across unstyled paragraphs.
+                current_paragraph_style = styles
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(ParagraphStyle::Plain);
             }
         }
     }
@@ -250,13 +257,13 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
         paragraphs.push((current_paragraph_style, current_paragraph_chars));
     }
 
-    // Second pass: compute each paragraph's top-Y position. rmscene's
-    // canonical algorithm advances ypos by exactly one `line_height`
-    // per paragraph — *not* per visual wrap line. The device's anchor
-    // calculation operates on logical paragraph indices, not rendered
-    // heights. Strokes anchored to a wrapped paragraph all share the
-    // paragraph's single top-Y; their on-page positions are then
-    // determined by their own (x, y) within the group.
+    // Second pass: compute each paragraph's top-Y position. Flat
+    // per-paragraph advance — wrap-aware breaks groups anchored to
+    // upper paragraphs (they shift up while groups anchored to lower
+    // paragraphs shift down even more, splitting multi-group
+    // annotations across the page). The flat model is what works for
+    // anchored handwriting on the upper portion; the slight
+    // misalignment for far-down groups is the trade-off.
     let _width = if rt.width > 0.0 { rt.width } else { 740.0 };
     let mut paragraph_y: Vec<f32> = Vec::with_capacity(paragraphs.len());
     for &(style, _n_chars) in &paragraphs {
