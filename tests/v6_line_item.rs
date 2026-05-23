@@ -67,3 +67,67 @@ fn more_color_highlight_shader_has_30_line_items() {
     let blocks = v6::parse(&bytes).expect("parse fixture");
     assert_eq!(count_scene_line_items(&blocks), 30);
 }
+
+/// Content assertion (not just block counting): for the smallest stroke
+/// fixture, verify the decoded Line geometry against rmscene's golden
+/// numbers. If this passes but a future change breaks point decoding,
+/// `roundtrip_all_fixtures` would also catch it — but this gives a faster
+/// signal about *which* field is wrong.
+#[test]
+fn normal_a_stroke_2_layers_line_contents() {
+    let bytes = sample("Normal_A_stroke_2_layers.rm");
+    let blocks = v6::parse(&bytes).expect("parse");
+    let lines: Vec<_> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::SceneLineItem(s) => s.line.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 lines with geometry");
+
+    // From rmscene: both strokes are FINELINER_2 (tool id 17) in BLACK
+    // (color id 0), 7 points each.
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(line.tool, 17, "line {i} tool mismatch (FINELINER_2 expected)");
+        assert_eq!(line.color, 0, "line {i} color mismatch (BLACK expected)");
+        assert_eq!(line.points.len(), 7, "line {i} point count mismatch");
+    }
+}
+
+/// Sanity sweep: every stroke-bearing fixture should decode at least one
+/// Line with at least one Point. Catches regressions where line geometry
+/// becomes empty after a refactor (would silently pass the count tests).
+#[test]
+fn all_stroke_fixtures_have_nonempty_lines() {
+    let fixtures = [
+        "Normal_A_stroke_2_layers.rm",
+        "Lines_v2.rm",
+        "Color_and_tool_v3.14.4.rm",
+        "More_color_highlight_shader_v3.15.4.2.rm",
+    ];
+    for fx in fixtures {
+        let bytes = sample(fx);
+        let blocks = v6::parse(&bytes).expect("parse");
+        let mut total_points = 0;
+        let mut nonempty = 0;
+        for b in &blocks {
+            if let Block::SceneLineItem(s) = b {
+                if let Some(line) = &s.line {
+                    if !line.points.is_empty() {
+                        nonempty += 1;
+                    }
+                    total_points += line.points.len();
+                }
+            }
+        }
+        assert!(
+            nonempty > 0,
+            "{fx}: every SceneLineItem had empty points — point parser broken"
+        );
+        assert!(
+            total_points >= nonempty,
+            "{fx}: point accounting impossible (nonempty={nonempty}, total={total_points})"
+        );
+    }
+}

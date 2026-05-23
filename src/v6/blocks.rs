@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 
 use super::reader::{BlockFrame, TaggedReader};
-use super::stream::{CrdtId, LwwValue};
+use super::stream::{CrdtId, LwwValue, TagType};
 use super::writer::TaggedWriter;
 
 /// One top-level block. We decode the types we care about and stash the rest
@@ -720,46 +720,233 @@ pub struct Line {
     pub color_rgba: Option<u32>,
 }
 
+/// A single sampled point along a stroke.
+///
+/// All fields are `f32` regardless of on-disk version. For v1 fixtures the
+/// values are the raw 32-bit floats; for v2 fixtures they're the packed
+/// integers widened to `f32` (lossless — v2 widths/speeds fit in u16 and
+/// u16 → f32 is exact). Storing as `f32` is what lets us round-trip
+/// v1 fixtures byte-for-byte; treating these as integers would quantize
+/// the floats and the re-encoded bytes wouldn't match the originals.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f32,
     pub y: f32,
-    pub speed: i32,
-    pub direction: i32,
-    pub width: i32,
-    pub pressure: i32,
+    pub speed: f32,
+    pub direction: f32,
+    pub width: f32,
+    pub pressure: f32,
 }
 
 impl SceneLineItemBlock {
-    /// First-commit placeholder: routes 0x05 through the existing Raw path
-    /// by reading the whole payload and stashing it. Returns a tombstoned
-    /// SceneLineItemBlock so the test sees the variant. Real tagged-field
-    /// decode lands next commit.
-    fn from_stream(_r: &mut TaggedReader<'_>, frame: &BlockFrame) -> Result<Self> {
-        // Deliberately do NOT consume the payload here — the outer
-        // `Block::read` loop captures any unread payload bytes as
-        // `extra_data`, which is what we want until the real decoder lands.
-        // raw_payload stays empty until we actually decode something.
+    fn from_stream(r: &mut TaggedReader<'_>, frame: &BlockFrame) -> Result<Self> {
+        // Shared SceneItemBlock framing (rmscene scene_stream.py:465).
+        let parent_id = r.read_id(1)?;
+        let item_id = r.read_id(2)?;
+        let left_id = r.read_id(3)?;
+        let right_id = r.read_id(4)?;
+        let deleted_length = r.read_u32(5)?;
+
+        // Tag 6 = value subblock. Absent when this stroke is tombstoned —
+        // the entry still occupies a CRDT slot for ordering, but it has
+        // no geometry.
+        let line = if r.has_subblock(6) {
+            // The line's point-encoding layout depends on the block-envelope
+            // version: v1 (legacy, 24-byte points) vs v2 (current, 14-byte
+            // points). Captured here before we descend into the subblock.
+            let point_version = frame.current_version;
+            let parsed = r.read_subblock(6, |sub| {
+                let item_type = sub.stream.read_u8()?;
+                if item_type != 0x03 {
+                    return Err(Error::V6Format(format!(
+                        "SceneLineItemBlock value subblock has item_type 0x{item_type:02X}, expected 0x03"
+                    )));
+                }
+                read_line(sub, point_version)
+            })?;
+            Some(parsed)
+        } else {
+            None
+        };
+
         Ok(Self {
             min_version: frame.min_version,
             current_version: frame.current_version,
-            parent_id: CrdtId::ZERO,
-            item_id: CrdtId::ZERO,
-            left_id: CrdtId::ZERO,
-            right_id: CrdtId::ZERO,
-            deleted_length: 0,
-            line: None,
+            parent_id,
+            item_id,
+            left_id,
+            right_id,
+            deleted_length,
+            line,
             raw_payload: Vec::new(),
             extra_data: Vec::new(),
         })
     }
 
-    /// First-commit placeholder: write nothing — relies on `extra_data`
-    /// captured by `Block::read` to round-trip. Real encoder lands with
-    /// the real decoder.
-    fn write_payload(&self, _w: &mut TaggedWriter) -> Result<()> {
+    fn write_payload(&self, w: &mut TaggedWriter) -> Result<()> {
+        w.write_id(1, self.parent_id);
+        w.write_id(2, self.item_id);
+        w.write_id(3, self.left_id);
+        w.write_id(4, self.right_id);
+        w.write_u32_tagged(5, self.deleted_length);
+
+        if let Some(line) = &self.line {
+            let point_version = self.current_version;
+            w.write_subblock(6, |w| {
+                w.write_raw_u8(0x03);
+                write_line(line, w, point_version)
+            })?;
+        }
         Ok(())
     }
+}
+
+/// Read a Line from inside the value-subblock cursor. The leading item_type
+/// byte has already been consumed by the caller.
+fn read_line(r: &mut TaggedReader<'_>, point_version: u8) -> Result<Line> {
+    let tool = r.read_u32(1)?;
+    let color = r.read_u32(2)?;
+    let thickness_scale = r.read_f64(3)?;
+    let starting_length = r.read_f32(4)?;
+
+    // Tag 5 = subblock holding tightly-packed Point records. No tagged
+    // fields inside — just N × point_size bytes.
+    let points = r.read_subblock(5, |sub| {
+        let len = sub.bytes_remaining();
+        let point_size = point_serialized_size(point_version)?;
+        if len % point_size != 0 {
+            return Err(Error::V6Format(format!(
+                "point data size {len} is not a multiple of point_size {point_size}"
+            )));
+        }
+        let n = len / point_size;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(read_point(&mut sub.stream, point_version)?);
+        }
+        Ok(out)
+    })?;
+
+    let timestamp = r.read_id(6)?;
+
+    // Tags 7 (move_id) and 8 (color_rgba) are optional — added in newer
+    // firmware. Peek before reading so we don't fault on older files.
+    let move_id = if r.has_tag(7, TagType::Id) {
+        Some(r.read_id(7)?)
+    } else {
+        None
+    };
+
+    let color_rgba = if r.has_tag(8, TagType::Byte4) {
+        Some(r.read_u32(8)?)
+    } else {
+        None
+    };
+
+    Ok(Line {
+        tool,
+        color,
+        thickness_scale,
+        starting_length,
+        points,
+        timestamp,
+        move_id,
+        color_rgba,
+    })
+}
+
+fn write_line(line: &Line, w: &mut TaggedWriter, point_version: u8) -> Result<()> {
+    w.write_u32_tagged(1, line.tool);
+    w.write_u32_tagged(2, line.color);
+    w.write_f64_tagged(3, line.thickness_scale);
+    w.write_f32_tagged(4, line.starting_length);
+    w.write_subblock(5, |w| {
+        for p in &line.points {
+            write_point(p, w, point_version)?;
+        }
+        Ok(())
+    })?;
+    w.write_id(6, line.timestamp);
+    if let Some(mid) = line.move_id {
+        w.write_id(7, mid);
+    }
+    if let Some(rgba) = line.color_rgba {
+        w.write_u32_tagged(8, rgba);
+    }
+    Ok(())
+}
+
+/// Byte size of one Point record at the given block-envelope version.
+/// v1 (legacy, ≤ firmware 3.0): 6 × f32 = 24 bytes.
+/// v2 (current): f32 x, f32 y, u16 speed, u16 width, u8 direction, u8 pressure = 14 bytes.
+fn point_serialized_size(version: u8) -> Result<usize> {
+    match version {
+        1 => Ok(0x18),
+        2 => Ok(0x0E),
+        v => Err(Error::V6Format(format!("unknown point version {v}"))),
+    }
+}
+
+fn read_point(s: &mut super::stream::Stream<'_>, version: u8) -> Result<Point> {
+    let x = s.read_f32()?;
+    let y = s.read_f32()?;
+    let (speed, direction, width, pressure) = match version {
+        1 => {
+            // Legacy: every field is a raw 32-bit float. The values on
+            // disk already encode the renderer's expected units (no
+            // rescaling needed) — we keep them as-is so re-encode is
+            // byte-identical. Rendering code that wants "ints" can apply
+            // rmscene's classic scale factors itself.
+            let speed = s.read_f32()?;
+            let direction = s.read_f32()?;
+            let width = s.read_f32()?;
+            let pressure = s.read_f32()?;
+            (speed, direction, width, pressure)
+        }
+        2 => {
+            // Packed-integer layout. The widening to f32 is lossless
+            // (u16 maxes at 65535, well inside f32's exact-integer range)
+            // and lets a single Point type cover both versions.
+            let speed = s.read_u16()? as f32;
+            let width = s.read_u16()? as f32;
+            let direction = s.read_u8()? as f32;
+            let pressure = s.read_u8()? as f32;
+            (speed, direction, width, pressure)
+        }
+        v => return Err(Error::V6Format(format!("unknown point version {v}"))),
+    };
+    Ok(Point {
+        x,
+        y,
+        speed,
+        direction,
+        width,
+        pressure,
+    })
+}
+
+fn write_point(p: &Point, w: &mut TaggedWriter, version: u8) -> Result<()> {
+    w.write_raw_f32(p.x);
+    w.write_raw_f32(p.y);
+    match version {
+        1 => {
+            // Inverse of read_point v1: raw f32s, no transform.
+            w.write_raw_f32(p.speed);
+            w.write_raw_f32(p.direction);
+            w.write_raw_f32(p.width);
+            w.write_raw_f32(p.pressure);
+        }
+        2 => {
+            // Round-trip safe because the value originated as a u16/u8
+            // and was widened on read.
+            w.write_raw_u16(p.speed as u16);
+            w.write_raw_u16(p.width as u16);
+            w.write_raw_u8(p.direction as u8);
+            w.write_raw_u8(p.pressure as u8);
+        }
+        v => return Err(Error::V6Format(format!("unknown point version {v}"))),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

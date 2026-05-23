@@ -183,6 +183,16 @@ impl<'a> TaggedReader<'a> {
         self.check_tag(index, TagType::Length4)
     }
 
+    /// `true` if the next field is at `index` with the given tag type.
+    /// Used by optional-field decoders that need to peek before deciding
+    /// whether to read or skip.
+    pub fn has_tag(&mut self, index: u32, ty: TagType) -> bool {
+        if self.bytes_remaining() == 0 {
+            return false;
+        }
+        self.check_tag(index, ty)
+    }
+
     pub fn read_string(&mut self, index: u32) -> Result<String> {
         self.read_subblock(index, |r| {
             let len = r.stream.read_varuint()? as usize;

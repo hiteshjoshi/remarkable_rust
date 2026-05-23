@@ -218,6 +218,12 @@ impl TaggedWriter {
         self.write_u16(v);
     }
 
+    /// Append a raw little-endian `f32` (no tag). Used inside the Point
+    /// subblock where every coordinate is a packed float.
+    pub fn write_raw_f32(&mut self, v: f32) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
     /// Append a varuint without a tag.
     pub fn write_raw_varuint(&mut self, v: u64) {
         self.write_varuint(v);
