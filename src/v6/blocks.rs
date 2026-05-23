@@ -718,6 +718,11 @@ pub struct Line {
     pub move_id: Option<CrdtId>,
     /// Explicit RGBA color set in newer firmware (overrides `color` when present).
     pub color_rgba: Option<u32>,
+    /// Trailing bytes inside the line-value subblock that this decoder
+    /// didn't consume. Captured verbatim so re-encode produces byte-equal
+    /// output across firmware versions we haven't fully decoded yet.
+    /// Empty for the rmscene reference fixtures.
+    pub extra_value_data: Vec<u8>,
 }
 
 /// A single sampled point along a stroke.
@@ -762,7 +767,17 @@ impl SceneLineItemBlock {
                         "SceneLineItemBlock value subblock has item_type 0x{item_type:02X}, expected 0x03"
                     )));
                 }
-                read_line(sub, point_version)
+                let mut line = read_line(sub, point_version)?;
+                // Capture any trailing bytes inside the line-value subblock —
+                // newer firmware adds tags here (e.g. tilt fields seen in
+                // v3.15+) that this decoder doesn't model yet. Preserving
+                // them is what lets re-encode survive byte-for-byte across
+                // firmware versions we haven't fully decoded.
+                let remaining = sub.bytes_remaining();
+                if remaining > 0 {
+                    line.extra_value_data = sub.stream.read_bytes(remaining)?.to_vec();
+                }
+                Ok(line)
             })?;
             Some(parsed)
         } else {
@@ -794,7 +809,12 @@ impl SceneLineItemBlock {
             let point_version = self.current_version;
             w.write_subblock(6, |w| {
                 w.write_raw_u8(0x03);
-                write_line(line, w, point_version)
+                write_line(line, w, point_version)?;
+                // Restore any newer-firmware tags we captured but didn't
+                // model. Empty for fixtures from rmscene's reference era;
+                // populated for on-device files from current firmware.
+                w.write_raw_slice(&line.extra_value_data);
+                Ok(())
             })?;
         }
         Ok(())
@@ -852,6 +872,7 @@ fn read_line(r: &mut TaggedReader<'_>, point_version: u8) -> Result<Line> {
         timestamp,
         move_id,
         color_rgba,
+        extra_value_data: Vec::new(),
     })
 }
 
