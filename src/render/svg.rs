@@ -49,6 +49,7 @@ pub enum Viewport {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct SvgOptions {
     /// How big to make the viewport — full-page (default) or crop.
     pub viewport: Viewport,
@@ -104,15 +105,55 @@ impl SvgOptions {
 /// The viewBox is set from the strokes' bounding box plus
 /// [`SvgOptions::padding`], so the resulting SVG fits content
 /// regardless of where on rM's infinite canvas the user drew.
-pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
-    let scene = SceneGraph::from_blocks(blocks);
-    let live = live_line_items(blocks);
+/// Precomputed layout for a v6 page, ready to be encoded.
+///
+/// Sits between [`v6::parse`](crate::v6::parse) and the final SVG/PNG
+/// emission. Holds the resolved [`SceneGraph`], the viewport rectangle
+/// in scene-units, and references to the live stroke items.
+///
+/// Most callers want [`to_svg`] which builds and emits in one step.
+/// Use `LayoutPlan` directly when you want to:
+///   - Inspect the computed viewport before emission
+///   - Reuse the layout across multiple output formats (SVG + PNG +
+///     stats) without re-walking the scene graph
+///   - Plug in a custom emitter
+pub struct LayoutPlan<'a> {
+    pub blocks: &'a [Block],
+    pub scene: SceneGraph<'a>,
+    /// Strokes that actually have geometry (line.is_some()), in file order.
+    pub live: Vec<&'a SceneLineItemBlock>,
+    /// Final viewBox in scene-unit coords: (x, y, width, height).
+    pub viewport: (f32, f32, f32, f32),
+    pub opts: SvgOptions,
+}
 
-    // Pick the viewport. Page mode mirrors how rmc/rmscene render —
-    // strokes land at their true page positions, so the resulting SVG
-    // matches what the user sees on the tablet. Tight mode crops to
-    // content, useful for OCR-only consumers.
-    let (vb_x, vb_y, vb_w, vb_h) = match opts.viewport {
+impl<'a> LayoutPlan<'a> {
+    /// Build the layout plan without emitting anything. Pure
+    /// computation — no string formatting, no allocation beyond what's
+    /// needed to walk the scene graph.
+    pub fn new(blocks: &'a [Block], opts: SvgOptions) -> Self {
+        let scene = SceneGraph::from_blocks(blocks);
+        let live = live_line_items(blocks);
+        let viewport = compute_viewport(blocks, &opts);
+        Self {
+            blocks,
+            scene,
+            live,
+            viewport,
+            opts,
+        }
+    }
+
+    /// Emit the layout as a stand-alone SVG document.
+    pub fn to_svg(&self) -> String {
+        emit_svg(self)
+    }
+}
+
+/// Compute the viewBox in scene-unit coords given the chosen viewport
+/// mode. Split out so [`LayoutPlan`] can call it without emission.
+fn compute_viewport(blocks: &[Block], opts: &SvgOptions) -> (f32, f32, f32, f32) {
+    match opts.viewport {
         Viewport::Page { width, height } => {
             // The .rm format uses x-centered coords (x ∈ [-W/2, +W/2])
             // with y starting at 0 going downward. Start from the page
@@ -143,37 +184,39 @@ pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
             bb.pad(padding);
             (bb.x_min, bb.y_min, bb.width(), bb.height())
         }
-    };
-    let width = vb_w;
-    let height = vb_h;
-    // Repackage as a Bbox for the rect+background emission below.
-    let bb = Bbox {
-        x_min: vb_x,
-        y_min: vb_y,
-        x_max: vb_x + vb_w,
-        y_max: vb_y + vb_h,
-    };
+    }
+}
 
-    let mut out = String::with_capacity(estimate_capacity(&live));
-    let _ = writeln!(
-        out,
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#
-    );
+/// Render every live stroke in `blocks` to a stand-alone SVG document.
+///
+/// Thin wrapper over [`LayoutPlan::new`] + [`LayoutPlan::to_svg`].
+/// Use [`LayoutPlan`] directly if you want to inspect the layout
+/// before emission or share it across encodings.
+pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
+    LayoutPlan::new(blocks, *opts).to_svg()
+}
+
+/// Emit a precomputed [`LayoutPlan`] as SVG. Pure string formatting —
+/// no scene-graph computation happens here.
+fn emit_svg(plan: &LayoutPlan<'_>) -> String {
+    let (vb_x, vb_y, vb_w, vb_h) = plan.viewport;
+    let mut out = String::with_capacity(estimate_capacity(&plan.live));
+    let _ = writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     let _ = writeln!(
         out,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{:.3} {:.3} {:.3} {:.3}" width="{:.0}" height="{:.0}">"#,
-        bb.x_min, bb.y_min, width, height, width, height,
+        vb_x, vb_y, vb_w, vb_h, vb_w, vb_h,
     );
-    if opts.background != "none" {
+    if plan.opts.background != "none" {
         let _ = writeln!(
             out,
             r#"  <rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" fill="{}"/>"#,
-            bb.x_min, bb.y_min, width, height, opts.background,
+            vb_x, vb_y, vb_w, vb_h, plan.opts.background,
         );
     }
     // Typed-text layer comes first so strokes overpaint it (matches
     // how the device renders: ink sits on top of typed content).
-    for b in blocks {
+    for b in plan.blocks {
         if let Block::RootText(rt) = b {
             out.push_str(&super::text::render_typed_text(rt));
             break; // only one RootText per page
@@ -184,17 +227,15 @@ pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
         out,
         r#"  <g fill="none" stroke-linecap="round" stroke-linejoin="round">"#
     );
-
-    for s in &live {
+    for s in &plan.live {
         // `live_line_items` filters to `s.line.is_some()`, but rely on
         // an `if let` here rather than `.expect()` so any future
         // refactor that loosens that filter degrades to "skip stroke"
         // instead of panicking on real user data.
         let Some(line) = s.line.as_ref() else { continue };
-        let (dx, dy) = scene.stroke_offset(s.parent_id);
-        write_stroke(&mut out, line, dx, dy, opts);
+        let (dx, dy) = plan.scene.stroke_offset(s.parent_id);
+        write_stroke(&mut out, line, dx, dy, &plan.opts);
     }
-
     let _ = writeln!(out, "  </g>");
     let _ = writeln!(out, "</svg>");
     out

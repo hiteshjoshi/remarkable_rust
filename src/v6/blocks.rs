@@ -285,6 +285,7 @@ impl AuthorIdsBlock {
 // ---------- 0x0A PageInfoBlock -------------------------------------------
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PageInfoBlock {
     pub min_version: u8,
     pub current_version: u8,
@@ -335,6 +336,7 @@ impl PageInfoBlock {
 // ---------- 0x0D SceneInfoBlock ------------------------------------------
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SceneInfoBlock {
     pub min_version: u8,
     pub current_version: u8,
@@ -708,6 +710,7 @@ fn write_text_format(
 //   - rmscene scene_stream.py:465 (shared SceneItemBlock framing)
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SceneLineItemBlock {
     pub min_version: u8,
     pub current_version: u8,
@@ -728,6 +731,7 @@ pub struct SceneLineItemBlock {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Line {
     pub tool: u32,
     pub color: u32,
@@ -755,6 +759,7 @@ pub struct Line {
 /// v1 fixtures byte-for-byte; treating these as integers would quantize
 /// the floats and the re-encoded bytes wouldn't match the originals.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -1043,6 +1048,7 @@ fn clamp_u8_lossy(v: f32, field: &str) -> Result<u8> {
 // All anchor fields are present together or all absent.
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Group {
     pub node_id: CrdtId,
     pub label: LwwValue<String>,
@@ -1051,6 +1057,7 @@ pub struct Group {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GroupAnchor {
     pub id: LwwValue<CrdtId>,
     pub kind: LwwValue<u8>,
@@ -1059,6 +1066,7 @@ pub struct GroupAnchor {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TreeNodeBlock {
     pub min_version: u8,
     pub current_version: u8,
@@ -1130,6 +1138,7 @@ impl TreeNodeBlock {
 // is walked downward at render time.
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SceneGroupItemBlock {
     pub min_version: u8,
     pub current_version: u8,
