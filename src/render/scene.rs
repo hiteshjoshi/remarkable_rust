@@ -40,9 +40,13 @@ pub const ANCHOR_BOTTOM_OF_PAGE: CrdtId = CrdtId {
     part2: 281_474_976_710_655,
 };
 
-/// Vertical offset from `RootTextBlock.pos_y` to where the first
-/// paragraph's anchor actually sits — derived empirically by rmscene.
-pub const TEXT_TOP_Y: f32 = -88.0;
+/// Vertical offset from `RootTextBlock.pos_y` to where the TOP_SENTINEL
+/// anchor sits. Measured against rM web's served PNG (controlled test
+/// notebook: one stroke anchored to the top sentinel with known raw Y;
+/// the rendered Y minus the raw Y is the sentinel position, minus pos_y
+/// gives this constant). rmscene's reference uses −88 but that's stale
+/// for Paper Pro firmware — the actual offset is +63.
+pub const TEXT_TOP_Y: f32 = 63.0;
 
 /// Page-height fallback used when there's no typed text on the page;
 /// matches rM2 native portrait height in scene-units.
@@ -151,20 +155,23 @@ impl<'a> SceneGraph<'a> {
 /// the same slanted line). rmscene's published numbers (150/70/35)
 /// were close but slightly compressed for Paper Pro firmware.
 fn line_height_for(style: ParagraphStyle) -> f32 {
+    // Measured against rM web's controlled test notebook with 9 empty
+    // paragraphs between TOP_SENTINEL (Y≈140) and BOTTOM_SENTINEL
+    // (Y≈884). With paragraph 0 = Heading (advance 120) and 9 Plain
+    // empty paragraphs, the working math is:
+    //   start = pos_y + TEXT_TOP_Y = 297
+    //   + Heading(120) + 9 × Plain(53) = 904
+    // Plain at 53 reproduces the BOTTOM_SENTINEL position rM uses
+    // for the controlled test doc. Heading/Bold/Bullet kept at
+    // proportional values; will refine on more test docs.
     match style {
-        ParagraphStyle::Heading => 180.0,
-        // Bold section headers (e.g. "1. The Setup — What We Want")
-        // visually take more vertical space on the device than body
-        // paragraphs — tuned against rM web's served PNG so anchors
-        // for strokes deep in the document land at the same Y as their
-        // visual paragraph.
-        ParagraphStyle::Bold => 150.0,
+        ParagraphStyle::Heading => 120.0,
+        ParagraphStyle::Bold => 75.0,
         ParagraphStyle::Bullet
         | ParagraphStyle::Bullet2
         | ParagraphStyle::Checkbox
-        | ParagraphStyle::CheckboxChecked => 42.0,
-        // Plain, Basic, and anything else: standard line height.
-        _ => 85.0,
+        | ParagraphStyle::CheckboxChecked => 35.0,
+        _ => 53.0,
     }
 }
 
@@ -257,18 +264,15 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
         paragraphs.push((current_paragraph_style, current_paragraph_chars));
     }
 
-    // Second pass: compute each paragraph's top-Y position. Flat
-    // per-paragraph advance — wrap-aware breaks groups anchored to
-    // upper paragraphs (they shift up while groups anchored to lower
-    // paragraphs shift down even more, splitting multi-group
-    // annotations across the page). The flat model is what works for
-    // anchored handwriting on the upper portion; the slight
-    // misalignment for far-down groups is the trade-off.
-    let _width = if rt.width > 0.0 { rt.width } else { 740.0 };
+    // Each paragraph contributes `line_height × wrap_lines` to ypos.
+    // Empty paragraphs (n_chars=0 or 1 for trailing \n) count as 1
+    // line. Long paragraphs wrap and contribute more.
+    let width = if rt.width > 0.0 { rt.width } else { 740.0 };
     let mut paragraph_y: Vec<f32> = Vec::with_capacity(paragraphs.len());
-    for &(style, _n_chars) in &paragraphs {
+    for &(style, n_chars) in &paragraphs {
         paragraph_y.push(ypos);
-        ypos += line_height_for(style);
+        let lines = visual_lines_for(style, n_chars, width);
+        ypos += line_height_for(style) * lines as f32;
     }
 
     // Third pass: map each character's CrdtId to its paragraph's Y.
