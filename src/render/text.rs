@@ -230,15 +230,14 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
         .map(|(id, lww)| (*id, lww.value))
         .collect();
 
-    // Items in stored order are CRDT-insertion order; sort by clock so
-    // the resulting string approximates reading order. Format items
-    // contribute no chars so they're skipped.
-    let mut ordered: Vec<_> = rt
-        .items
-        .iter()
+    // Walk the CRDT sequence in text-display order via left/right
+    // links — sort-by-clock scrambles text that's been edited in the
+    // middle of a paragraph. The shared walker lives in
+    // [`super::scene::order_items_by_links`].
+    let ordered: Vec<_> = super::scene::order_items_by_links(&rt.items)
+        .into_iter()
         .filter(|it| matches!(it.value, TextItemValue::Run(_)))
         .collect();
-    ordered.sort_by_key(|it| (it.item_id.part1, it.item_id.part2));
 
     let mut flat = String::new();
     let mut style_ranges: Vec<(usize, ParagraphStyle)> = Vec::new();

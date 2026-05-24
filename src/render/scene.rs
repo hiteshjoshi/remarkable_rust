@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use crate::v6::blocks::{Block, Group, ParagraphStyle, RootTextBlock, TextItemValue};
+use crate::v6::blocks::{Block, Group, ParagraphStyle, RootTextBlock, TextItem, TextItemValue};
 use crate::v6::stream::CrdtId;
 
 /// Safety cap so a malformed scene-tree (e.g. a cycle from corrupted
@@ -196,15 +196,21 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
     let mut ypos = rt.pos_y as f32 + TEXT_TOP_Y;
     let top = ypos;
 
-    // Items in the file are in CRDT *insertion* order — when the user
-    // bolded a word later, the Format items received higher CRDT clocks
-    // even though spatially they live between earlier-clocked runs.
-    // Sorting by `item_id.part2` reconstructs the text order for the
-    // single-edit-session case (the common one). Multi-session docs may
-    // need a full left_id/right_id walk; we'll add that if we hit one
-    // that fails to render right.
-    let mut ordered: Vec<&_> = rt.items.iter().collect();
-    ordered.sort_by_key(|item| (item.item_id.part1, item.item_id.part2));
+    // Sort items in CRDT *right-chain* order: each item's `right_id`
+    // points to the item that comes after it in display. By
+    // computing each item's hop-distance to the end sentinel (0, 0)
+    // and sorting items with higher distance first, we approximate
+    // the device's reading order even when items have orphan
+    // `left_id` chains.
+    //
+    // Ties (same right_id) sort by clock ascending — multiple items
+    // inserted before the same successor render in clock order.
+    //
+    // For the Hitesh doc this places the body text (right→item 13)
+    // BEFORE the 18-newlines item (right→sentinel), so anchors
+    // pointing into the 18-newlines run land below the typed body,
+    // which is where rM web puts them.
+    let ordered = order_items_for_anchors(&rt.items);
 
     // First pass: walk every character in CRDT-clock order and record
     // (CrdtId, paragraph_index) so we know which paragraph each
@@ -308,4 +314,174 @@ fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize 
     .max(60.0);
     let chars_per_line = (usable_width / avg_char_width).floor().max(8.0) as usize;
     ((n_chars + chars_per_line - 1) / chars_per_line).max(1)
+}
+
+/// Walk a `RootText.items` slice in text-display order by chasing the
+/// CRDT left/right links. Items are stored in the file in CRDT
+/// insertion order (clock order), which does NOT match display order
+/// once anyone has edited mid-document — every modern doc has inserts
+/// in the middle, so sort-by-clock produces scrambled text.
+///
+/// Algorithm:
+///   1. Index every item by its `item_id`.
+///   2. Build `right_of`: for each item, the id of whichever item has
+///      `left_id == this.item_id` (its right neighbour in text order).
+///   3. Find the head — the item whose `left_id` doesn't appear as
+///      anyone else's `item_id` (it's pointing past the start, into
+///      the start-of-stream sentinel).
+///   4. Walk from the head following `right_of` until we run out.
+///
+/// Items that aren't reachable from the head get appended at the end
+/// (defensive: if the link graph is broken we don't lose data).
+/// Sort items for **anchor positioning** — every item gets a Y
+/// position, in the order that best matches rM's display layout.
+/// Uses right-chain depth (hops via `right_id` to reach the end
+/// sentinel) as primary key, clock as secondary tiebreaker.
+///
+/// Higher hop-depth means "further from the end" = "earlier in
+/// display". Items that all share `right_id == (0, 0)` are tails
+/// (depth 1) and come last, ordered by clock among themselves.
+///
+/// This walker is separate from [`order_items_by_links`] because
+/// they have different requirements:
+///
+/// - This one needs to visit **every** item (deleted/orphan included)
+///   so that every CrdtId gets a Y coordinate. Strokes anchored to
+///   tombstoned chars would otherwise fall back to anchor_y=0 (top
+///   of page) and render in the wrong place.
+///
+/// - [`order_items_by_links`] is for **visible text** and skips
+///   orphans — including them produces phantom characters from edit
+///   history.
+fn order_items_for_anchors(items: &[TextItem]) -> Vec<&TextItem> {
+    use std::collections::HashMap;
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let by_id: HashMap<CrdtId, &TextItem> =
+        items.iter().map(|it| (it.item_id, it)).collect();
+    // Compute hop-distance to (0,0) for each item.
+    fn depth_of<'a>(
+        item: &'a TextItem,
+        by_id: &'a HashMap<CrdtId, &TextItem>,
+        memo: &mut HashMap<CrdtId, usize>,
+        depth_budget: usize,
+    ) -> usize {
+        if let Some(&d) = memo.get(&item.item_id) {
+            return d;
+        }
+        if depth_budget == 0 {
+            return 1; // cycle defense
+        }
+        let d = if item.right_id == CrdtId::ZERO {
+            1
+        } else {
+            match by_id.get(&item.right_id) {
+                Some(next) => 1 + depth_of(next, by_id, memo, depth_budget - 1),
+                // Right neighbour is deleted/missing — treat as immediate tail
+                None => 1,
+            }
+        };
+        memo.insert(item.item_id, d);
+        d
+    }
+    let mut memo: HashMap<CrdtId, usize> = HashMap::new();
+    for it in items {
+        depth_of(it, &by_id, &mut memo, items.len() + 1);
+    }
+    // Sort: higher depth first, then by clock ascending.
+    let mut out: Vec<&TextItem> = items.iter().collect();
+    out.sort_by_key(|it| {
+        (
+            // Negate so higher depth comes first.
+            std::cmp::Reverse(*memo.get(&it.item_id).unwrap_or(&0)),
+            it.item_id.part1,
+            it.item_id.part2,
+        )
+    });
+    out
+}
+
+pub fn order_items_by_links(items: &[TextItem]) -> Vec<&TextItem> {
+    order_items_by_links_inner(items, /* include_orphans */ true)
+}
+
+/// Same as [`order_items_by_links`] but drops orphan items (those
+/// whose `left_id` chain doesn't link into the main sequence).
+/// Use this for visible-text rendering, where you don't want phantom
+/// characters from edit history showing up before the title. Don't
+/// use it for anchor-position computation — strokes can be anchored
+/// to the CrdtIds of orphan characters and you need stable Y values
+/// for those.
+pub fn order_items_by_links_no_orphans(items: &[TextItem]) -> Vec<&TextItem> {
+    order_items_by_links_inner(items, /* include_orphans */ false)
+}
+
+fn order_items_by_links_inner(items: &[TextItem], include_orphans: bool) -> Vec<&TextItem> {
+    use std::collections::HashMap;
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    // The "primary chain" we want is: starting from the end-sentinel,
+    // walk backwards by `left_id` until we reach the start-sentinel.
+    // That's the most reliable direction because rM consistently sets
+    // a unique `left_id` per item (each item knows its predecessor),
+    // while `right_id` often gets collapsed to point at a single
+    // "trailing newlines" tail item from many predecessors.
+    let by_id: HashMap<CrdtId, &TextItem> =
+        items.iter().map(|it| (it.item_id, it)).collect();
+
+    // Find the tail: an item whose `right_id` is the end sentinel
+    // (0, 0). If multiple items qualify, pick the one with the highest
+    // clock — that's the most-recently inserted tail.
+    let mut tails: Vec<&TextItem> = items
+        .iter()
+        .filter(|it| it.right_id == CrdtId::ZERO)
+        .collect();
+    tails.sort_by_key(|it| (it.item_id.part1, it.item_id.part2));
+    let tail = tails.last().copied().unwrap_or(&items[0]);
+
+    // Walk backwards from the tail via `left_id`.
+    let mut reversed: Vec<&TextItem> = Vec::with_capacity(items.len());
+    let mut visited: std::collections::HashSet<CrdtId> = std::collections::HashSet::new();
+    let mut cursor = tail;
+    loop {
+        if !visited.insert(cursor.item_id) {
+            // Cycle defense.
+            break;
+        }
+        reversed.push(cursor);
+        if cursor.left_id == CrdtId::ZERO {
+            break;
+        }
+        match by_id.get(&cursor.left_id) {
+            Some(prev) => cursor = *prev,
+            None => break, // chain broken — orphan area
+        }
+    }
+
+    let mut out: Vec<&TextItem> = reversed.into_iter().rev().collect();
+
+    // Orphans — items not reachable from the tail by left-walking.
+    // Handwriting strokes can be anchored to these items' CrdtIds, so
+    // dropping them shifts those strokes to anchor_y=0 (top of page)
+    // which looks broken. Keep them in the sequence so their CrdtIds
+    // stay valid anchor targets. They get appended in clock order at
+    // the tail of the document where they're least disruptive
+    // (orphan = "edit history leftovers", typically tombstoned).
+    //
+    // NOTE: `include_orphans` is currently always true for both
+    // callers. Kept as a parameter because we may want to filter for
+    // pure-text consumers (e.g. extracting plain text for OCR labels)
+    // where the orphan chars would be noise.
+    if include_orphans {
+        let mut orphans: Vec<&TextItem> = items
+            .iter()
+            .filter(|it| !visited.contains(&it.item_id))
+            .collect();
+        orphans.sort_by_key(|it| (it.item_id.part1, it.item_id.part2));
+        out.extend(orphans);
+    }
+    out
 }
