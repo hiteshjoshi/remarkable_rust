@@ -187,9 +187,22 @@ fn parse_paragraphs(md: &str) -> Vec<Para> {
 
     for ev in Parser::new(md) {
         match ev {
-            Event::Start(Tag::Heading { .. }) => {
+            Event::Start(Tag::Heading { level, .. }) => {
                 close(&mut current, &mut paragraphs);
-                open(&mut current, ParagraphStyle::Heading);
+                // The v6 format has two heading-tier styles: `Heading`
+                // (large serif title) and `Bold` (body-size, weight 700).
+                // Map markdown heading levels intent-fully:
+                //   - `#`  / `##` → Heading (titles, used once per page)
+                //   - `###` and deeper → Bold (section sub-headers)
+                // This lets `##` and `###` produce visually distinct
+                // sizes on the device — matches the user's mental model
+                // from web HTML even though there's only two physical
+                // sizes available.
+                let style = match level as usize {
+                    1 | 2 => ParagraphStyle::Heading,
+                    _ => ParagraphStyle::Bold,
+                };
+                open(&mut current, style);
             }
             Event::End(TagEnd::Heading(_)) => {
                 close(&mut current, &mut paragraphs);
