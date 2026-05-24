@@ -15,6 +15,17 @@ use crate::error::{Error, Result};
 
 use super::stream::{CrdtId, LwwValue, Stream, TagType};
 
+/// Safety ceiling on a single block's declared payload size. Real
+/// on-device blocks max out at a few hundred KB; 16 MB leaves room
+/// for any future embedded asset while preventing a malicious /
+/// corrupted file from triggering a multi-GB allocation request.
+pub const MAX_BLOCK_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Safety ceiling on a tagged subblock's declared length. Used by
+/// [`TaggedReader::read_subblock`] to bound nested-allocation risk.
+/// Same magnitude as the block ceiling above.
+pub const MAX_SUBBLOCK_BYTES: usize = 16 * 1024 * 1024;
+
 /// Top-level block envelope.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockFrame {
@@ -71,6 +82,28 @@ impl<'a> TaggedReader<'a> {
             return Ok(None);
         }
         let payload_len = self.stream.read_u32()?;
+        // Sanity ceiling on advertised block size. A malicious /
+        // corrupted file could claim a multi-GB block, which would
+        // cause downstream allocators to either OOM or take
+        // arbitrarily long. Real on-device blocks max out around
+        // ~200 KB; 16 MB gives plenty of headroom for any future
+        // embedded asset while staying well clear of memory
+        // exhaustion territory.
+        if payload_len as usize > MAX_BLOCK_PAYLOAD_BYTES {
+            return Err(Error::V6Format(format!(
+                "block payload_len {payload_len} exceeds safety ceiling \
+                 {MAX_BLOCK_PAYLOAD_BYTES} — refusing to allocate"
+            )));
+        }
+        // Bounds check against actual remaining bytes — a header that
+        // declares a length running past EOF is a corrupted file.
+        if self.stream.position() + payload_len as usize > self.stream.len() {
+            return Err(Error::V6Format(format!(
+                "block payload_len {payload_len} would read past EOF \
+                 at offset {}",
+                self.stream.position()
+            )));
+        }
         let unknown = self.stream.read_u8()?;
         if unknown != 0 {
             return Err(Error::V6Format(format!(
@@ -163,8 +196,26 @@ impl<'a> TaggedReader<'a> {
     ) -> Result<R> {
         self.expect_tag(index, TagType::Length4)?;
         let len = self.stream.read_u32()? as usize;
+        // Safety ceiling — see MAX_SUBBLOCK_BYTES docstring.
+        if len > MAX_SUBBLOCK_BYTES {
+            return Err(Error::V6Format(format!(
+                "subblock length {len} exceeds safety ceiling \
+                 {MAX_SUBBLOCK_BYTES} — refusing to allocate"
+            )));
+        }
         let start = self.stream.position();
-        let end = start + len;
+        // Range check: subblock can't extend past the parent boundary
+        // or past EOF.
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error::V6Format(format!(
+                "subblock length {len} from offset {start} overflows usize"
+            )))?;
+        if end > self.stream.len() {
+            return Err(Error::V6Format(format!(
+                "subblock length {len} would read past EOF at offset {start}"
+            )));
+        }
         let saved_boundary = self.boundary.replace(end);
         let result = inner(self);
         // Always restore boundary even on error.
