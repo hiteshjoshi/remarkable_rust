@@ -979,16 +979,43 @@ fn write_point(p: &Point, w: &mut TaggedWriter, version: u8) -> Result<()> {
             w.write_raw_f32(p.pressure);
         }
         2 => {
-            // Round-trip safe because the value originated as a u16/u8
-            // and was widened on read.
-            w.write_raw_u16(p.speed as u16);
-            w.write_raw_u16(p.width as u16);
-            w.write_raw_u8(p.direction as u8);
-            w.write_raw_u8(p.pressure as u8);
+            // v2 stores these as packed u16/u8. Round-trip safe when
+            // the value originated from a v2 read (widening was
+            // lossless). But out-of-range values from corrupted /
+            // synthetic input would silently wrap to 0 here; clamp
+            // and surface via the V6Format error path so callers
+            // know we lost precision.
+            w.write_raw_u16(clamp_u16_lossy(p.speed, "speed")?);
+            w.write_raw_u16(clamp_u16_lossy(p.width, "width")?);
+            w.write_raw_u8(clamp_u8_lossy(p.direction, "direction")?);
+            w.write_raw_u8(clamp_u8_lossy(p.pressure, "pressure")?);
         }
         v => return Err(Error::V6Format(format!("unknown point version {v}"))),
     }
     Ok(())
+}
+
+/// Truncate an f32 to u16 with a range check. Returns V6Format error
+/// if the value falls outside `[0, u16::MAX]` — this catches silent
+/// wrap-around when writing corrupted / out-of-range stroke data.
+fn clamp_u16_lossy(v: f32, field: &str) -> Result<u16> {
+    if !(0.0..=(u16::MAX as f32)).contains(&v) {
+        return Err(Error::V6Format(format!(
+            "Point.{field}={v} out of range for u16 (0..={})",
+            u16::MAX
+        )));
+    }
+    Ok(v as u16)
+}
+
+fn clamp_u8_lossy(v: f32, field: &str) -> Result<u8> {
+    if !(0.0..=(u8::MAX as f32)).contains(&v) {
+        return Err(Error::V6Format(format!(
+            "Point.{field}={v} out of range for u8 (0..={})",
+            u8::MAX
+        )));
+    }
+    Ok(v as u8)
 }
 
 // ---------- 0x02 TreeNodeBlock -------------------------------------------

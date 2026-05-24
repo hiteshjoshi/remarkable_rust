@@ -186,7 +186,11 @@ pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
     );
 
     for s in &live {
-        let line = s.line.as_ref().expect("filtered to live by live_line_items");
+        // `live_line_items` filters to `s.line.is_some()`, but rely on
+        // an `if let` here rather than `.expect()` so any future
+        // refactor that loosens that filter degrades to "skip stroke"
+        // instead of panicking on real user data.
+        let Some(line) = s.line.as_ref() else { continue };
         let (dx, dy) = scene.stroke_offset(s.parent_id);
         write_stroke(&mut out, line, dx, dy, opts);
     }

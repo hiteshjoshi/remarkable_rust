@@ -60,7 +60,7 @@ pub fn render_typed_text(rt: &RootTextBlock) -> String {
 /// spacing) is emitted.
 fn emit_paragraph(
     out: &mut String,
-    p: &Paragraph<'_>,
+    p: &Paragraph,
     x: f32,
     y: f32,
     width: f32,
@@ -91,7 +91,7 @@ fn emit_paragraph(
 
     let body_x = x + indent;
     let body_width = width - indent;
-    let lines = wrap_lines(p.text, body_width, m.char_width);
+    let lines = wrap_lines(&p.text, body_width, m.char_width);
 
     if let (Some(glyph), Some(first_line)) = (prefix, lines.first()) {
         // First-line baseline. The prefix sits at the same baseline as
@@ -214,14 +214,20 @@ fn wrap_lines(text: &str, width: f32, char_width: f32) -> Vec<String> {
     out
 }
 
-// ─── Paragraph extraction (unchanged from foreignObject version) ─────
+// ─── Paragraph extraction ────────────────────────────────────────────
 
-struct Paragraph<'a> {
+/// Owned-content paragraph. Earlier versions kept a `&'a str` slice
+/// into a temporary `String`, dodging the borrow checker by leaking
+/// the buffer via `Box::leak`. That worked but leaked the doc's full
+/// typed-text length on every `to_svg` call — a server rendering N
+/// docs over its lifetime accumulated N leaks. Owning the substring
+/// per-paragraph is bounded and predictable.
+struct Paragraph {
     style: ParagraphStyle,
-    text: &'a str,
+    text: String,
 }
 
-fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
+fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph> {
     use std::collections::HashMap;
 
     let styles: HashMap<_, _> = rt
@@ -239,18 +245,16 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
         .filter(|it| matches!(it.value, TextItemValue::Run(_)))
         .collect();
 
+    // Concatenate every Run's text into one buffer while tracking
+    // where each paragraph's style transition begins. Then slice the
+    // buffer into per-paragraph owned strings.
     let mut flat = String::new();
     let mut style_ranges: Vec<(usize, ParagraphStyle)> = Vec::new();
-    // Paragraph 0's style lives at the CRDT sentinel key (0, 0) —
-    // see comment in render::scene::anchor_positions_from_text. Picking
-    // it up here is what makes the title render as Heading.
     let mut current_style = styles
         .get(&crate::v6::stream::CrdtId::ZERO)
         .copied()
         .unwrap_or(ParagraphStyle::Plain);
     let mut new_paragraph = false; // first paragraph already initialized
-    // Seed the style range for paragraph 0 at byte offset 0 so the
-    // peek-and-advance loop below picks it up before we see any chars.
     style_ranges.push((0, current_style));
 
     for item in &ordered {
@@ -281,19 +285,16 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
         }
     }
 
-    // Leak into 'static so we can hand out &str refs from one place.
-    // Single render is short-lived; the leak is bounded.
-    let flat: &'static str = Box::leak(flat.into_boxed_str());
-
-    let mut out: Vec<Paragraph<'_>> = Vec::new();
+    let mut out: Vec<Paragraph> = Vec::new();
     let mut idx = 0usize;
     let mut style_iter = style_ranges.into_iter().peekable();
     let mut current_para_style = ParagraphStyle::Plain;
     while idx < flat.len() {
-        while let Some((next_start, _)) = style_iter.peek() {
-            if *next_start <= idx {
-                let (_, s) = style_iter.next().expect("just peeked");
+        // Advance the style cursor to whichever range applies at idx.
+        while let Some(&(next_start, s)) = style_iter.peek() {
+            if next_start <= idx {
                 current_para_style = s;
+                style_iter.next();
             } else {
                 break;
             }
@@ -307,13 +308,16 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph<'_>> {
         } else {
             end
         };
-        let mut display = &flat[idx..display_end];
-        if display.ends_with('\u{2028}') {
-            display = &display[..display.len() - "\u{2028}".len()];
+        let mut display_slice = &flat[idx..display_end];
+        // Some rM-editor outputs include a Unicode LINE-SEPARATOR
+        // (U+2028) right before the `\n`. Strip it so the visible
+        // text doesn't carry a phantom whitespace control character.
+        if display_slice.ends_with('\u{2028}') {
+            display_slice = &display_slice[..display_slice.len() - "\u{2028}".len()];
         }
         out.push(Paragraph {
             style: current_para_style,
-            text: display,
+            text: display_slice.to_owned(),
         });
         idx = end;
     }

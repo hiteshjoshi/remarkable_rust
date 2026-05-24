@@ -121,14 +121,31 @@ impl<'a> SceneGraph<'a> {
     /// ancestor that carries an anchor contributes its `(origin_x,
     /// paragraph_y)` to the running sum — this is how a sub-group that
     /// itself sits inside an anchored parent inherits the parent's
-    /// page position. The walk stops at the first group with no parent
-    /// edge or after `MAX_GROUP_DEPTH` hops (a defensive cap against
-    /// malformed-CRDT cycles).
+    /// page position.
+    ///
+    /// Two layers of defense against malformed input:
+    ///
+    /// 1. **Visited set** — a `HashSet<CrdtId>` tracks every node
+    ///    visited on this walk. If the parent chain ever loops back
+    ///    to a node we've already seen (A→B→A), we stop. Without this
+    ///    a cyclic CRDT could contribute the same offset multiple
+    ///    times until the depth budget ran out, producing huge wrong
+    ///    translations.
+    ///
+    /// 2. **Hop cap** — `MAX_GROUP_DEPTH` bounds the chain length even
+    ///    if the visited check is bypassed somehow (e.g. a very deep
+    ///    legitimate tree on a future firmware). Real on-device docs
+    ///    have ≤4 nesting levels in the wild; 64 is generous.
     pub fn stroke_offset(&self, parent_id: CrdtId) -> (f32, f32) {
         let mut tx = 0.0;
         let mut ty = 0.0;
         let mut cursor = parent_id;
+        let mut visited: std::collections::HashSet<CrdtId> = std::collections::HashSet::new();
         for _ in 0..MAX_GROUP_DEPTH {
+            if !visited.insert(cursor) {
+                // Cycle detected — A→B→A. Stop accumulating.
+                break;
+            }
             if let Some(group) = self.groups.get(&cursor) {
                 if let Some(anchor) = &group.anchor {
                     tx += anchor.origin_x.value;
@@ -354,40 +371,66 @@ fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize 
 ///   orphans — including them produces phantom characters from edit
 ///   history.
 fn order_items_for_anchors(items: &[TextItem]) -> Vec<&TextItem> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     if items.is_empty() {
         return Vec::new();
     }
     let by_id: HashMap<CrdtId, &TextItem> =
         items.iter().map(|it| (it.item_id, it)).collect();
-    // Compute hop-distance to (0,0) for each item.
-    fn depth_of<'a>(
-        item: &'a TextItem,
-        by_id: &'a HashMap<CrdtId, &TextItem>,
-        memo: &mut HashMap<CrdtId, usize>,
-        depth_budget: usize,
-    ) -> usize {
-        if let Some(&d) = memo.get(&item.item_id) {
-            return d;
-        }
-        if depth_budget == 0 {
-            return 1; // cycle defense
-        }
-        let d = if item.right_id == CrdtId::ZERO {
-            1
-        } else {
-            match by_id.get(&item.right_id) {
-                Some(next) => 1 + depth_of(next, by_id, memo, depth_budget - 1),
-                // Right neighbour is deleted/missing — treat as immediate tail
-                None => 1,
-            }
-        };
-        memo.insert(item.item_id, d);
-        d
-    }
+
+    // Compute hop-distance to (0,0) iteratively (no recursion, so a
+    // 100k-item doc with a long right-chain doesn't blow the stack).
+    // Algorithm: for each item, walk forward via right_id, accumulate
+    // the chain into a Vec, then assign decreasing depths back.
+    // Cycle defense: a per-walk `seen` set; any revisit truncates the
+    // chain and remaining nodes default to a tail-like depth.
+    //
+    // Depth semantics:
+    //   - An item with `right_id == ZERO` (sentinel) has depth 1.
+    //   - An item whose right neighbour has depth D has depth D + 1.
+    //   - An item whose right neighbour is missing / cyclic / sentinel
+    //     also has depth 1 — it's effectively a tail.
     let mut memo: HashMap<CrdtId, usize> = HashMap::new();
-    for it in items {
-        depth_of(it, &by_id, &mut memo, items.len() + 1);
+    for start in items {
+        if memo.contains_key(&start.item_id) {
+            continue;
+        }
+        // Walk the right-chain until we hit memoized data, sentinel,
+        // missing neighbour, or cycle. Collect into `chain` then
+        // back-fill depths in reverse.
+        let mut chain: Vec<CrdtId> = Vec::new();
+        let mut seen: HashSet<CrdtId> = HashSet::new();
+        // tail_offset = depth of the entity right of chain[last].
+        //   0 → chain[last] is itself a tail (sentinel/missing/cycle)
+        //   D → chain[last]'s right has known depth D (memoized)
+        // chain[last] depth = tail_offset + 1.
+        let mut tail_offset: usize = 0;
+        let mut cursor = start;
+        loop {
+            if !seen.insert(cursor.item_id) {
+                // Cycle. The chain so far gets `tail_offset = 0`.
+                break;
+            }
+            chain.push(cursor.item_id);
+            if cursor.right_id == CrdtId::ZERO {
+                // Sentinel right neighbour → chain[last] is tail (depth 1).
+                break;
+            }
+            if let Some(&depth) = memo.get(&cursor.right_id) {
+                // Memoized — chain[last] depth = depth + 1.
+                tail_offset = depth;
+                break;
+            }
+            match by_id.get(&cursor.right_id) {
+                Some(next) => cursor = next,
+                None => break, // right neighbour deleted → chain[last] is tail
+            }
+        }
+        // Assign depths from chain tail (last pushed) back toward head.
+        // chain[last] gets depth `tail_offset + 1`, then +1 per step back.
+        for (i, id) in chain.iter().rev().enumerate() {
+            memo.entry(*id).or_insert(tail_offset + 1 + i);
+        }
     }
     // Sort: higher depth first, then by clock ascending.
     let mut out: Vec<&TextItem> = items.iter().collect();
