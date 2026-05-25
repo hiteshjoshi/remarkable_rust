@@ -419,8 +419,14 @@ pub(crate) fn build_table_svg(rows: &[Vec<String>], aligns: &[Alignment]) -> Str
     let width = total;
     let height: u32 = row_heights.iter().sum::<u32>() + 4; // border allowance
     let mut svg = String::with_capacity(2048);
+    // Explicit font fallback chain: usvg walks this list in order and
+    // uses the first family present in its fontdb. Without an explicit
+    // list, "serif" alone would resolve via fontdb's default mapping
+    // (set in src/raster.rs) — which previously pointed at Georgia
+    // unconditionally and produced empty cell grids on Linux containers
+    // that don't have Georgia installed.
     svg.push_str(&format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="Georgia, serif" font-size="{FONT_SIZE}">
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="Georgia, 'Liberation Serif', 'DejaVu Serif', 'Times New Roman', serif" font-size="{FONT_SIZE}">
 "#
     ));
 

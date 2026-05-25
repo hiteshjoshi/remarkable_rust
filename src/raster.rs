@@ -24,12 +24,69 @@ fn fontdb() -> Arc<Fontdb> {
         .get_or_init(|| {
             let mut db = Fontdb::new();
             db.load_system_fonts();
-            db.set_serif_family("Georgia");
-            db.set_sans_serif_family("Helvetica");
-            db.set_monospace_family("Menlo");
+            // Generic-family resolution. We pick the FIRST font from each
+            // list that the system actually has installed:
+            //   - macOS / iOS dev machines: have Georgia / Helvetica / Menlo
+            //   - Linux production containers: have DejaVu and/or Liberation
+            //
+            // Previously we set "serif" → "Georgia" unconditionally. On a
+            // Linux container without Georgia, usvg would lay out zero
+            // glyphs and tables rendered as empty cell grids on the tablet.
+            //
+            // `set_*_family` only accepts a single name, so we try a small
+            // ordered list and use whichever the loaded fontdb knows about.
+            set_first_available(
+                &mut db,
+                FamilyKind::Serif,
+                &["Georgia", "Liberation Serif", "DejaVu Serif", "Times New Roman"],
+            );
+            set_first_available(
+                &mut db,
+                FamilyKind::SansSerif,
+                &["Helvetica", "Liberation Sans", "DejaVu Sans", "Arial"],
+            );
+            set_first_available(
+                &mut db,
+                FamilyKind::Monospace,
+                &["Menlo", "Liberation Mono", "DejaVu Sans Mono", "Courier New"],
+            );
             Arc::new(db)
         })
         .clone()
+}
+
+enum FamilyKind {
+    Serif,
+    SansSerif,
+    Monospace,
+}
+
+fn set_first_available(db: &mut Fontdb, kind: FamilyKind, candidates: &[&str]) {
+    for name in candidates {
+        let query = usvg::fontdb::Query {
+            families: &[usvg::fontdb::Family::Name(name)],
+            ..usvg::fontdb::Query::default()
+        };
+        if db.query(&query).is_some() {
+            match kind {
+                FamilyKind::Serif => db.set_serif_family(*name),
+                FamilyKind::SansSerif => db.set_sans_serif_family(*name),
+                FamilyKind::Monospace => db.set_monospace_family(*name),
+            }
+            return;
+        }
+    }
+    // No candidate matched — leave usvg's default. Logs at warn level so
+    // ops can see this on first request after a deploy.
+    tracing::warn!(
+        candidates = ?candidates,
+        "no candidate font found for {}; usvg fallback will be used",
+        match kind {
+            FamilyKind::Serif => "serif",
+            FamilyKind::SansSerif => "sans-serif",
+            FamilyKind::Monospace => "monospace",
+        }
+    );
 }
 
 /// Rasterize an SVG string to PNG bytes. Returns an error if the SVG fails
@@ -70,5 +127,48 @@ mod tests {
         let png = svg_to_png(svg).expect("rasterize");
         assert!(!png.is_empty());
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n", "must be a PNG");
+    }
+
+    /// Regression for the "empty table cells" bug: the SVG referenced
+    /// a font (Georgia) that wasn't installed in the production Linux
+    /// container, so usvg laid out zero glyphs and the rasterized
+    /// table came back as a grid with no text. This test reproduces
+    /// the path that breaks — rasterize an SVG with a `<text>`
+    /// element and count non-white pixels in the output. If the text
+    /// rendered, there will be many dark pixels; if it didn't, the
+    /// output is solid white and we fail loudly.
+    ///
+    /// The test passes only if SOME serif-family font is resolvable.
+    /// On a system with no fonts at all it would (correctly) fail.
+    #[test]
+    fn rasterizes_text_with_real_glyphs() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60" viewBox="0 0 200 60" font-family="Georgia, 'Liberation Serif', 'DejaVu Serif', serif" font-size="28">
+            <rect x="0" y="0" width="200" height="60" fill="white"/>
+            <text x="10" y="40" fill="black">Hello</text>
+        </svg>"#;
+        let png = svg_to_png(svg).expect("rasterize text");
+
+        // Decode the PNG back via tiny_skia (already in scope; saves us
+        // pulling the `png` crate in as a direct dep for one test).
+        let pixmap = tiny_skia::Pixmap::decode_png(&png).expect("decode png");
+        let data = pixmap.data();
+        let mut dark_pixels = 0usize;
+        // Pixmap data is RGBA, 4 bytes per pixel. A "dark" pixel is any
+        // whose red channel is meaningfully below 255 (white). 240
+        // leaves room for anti-aliasing on the glyph edges.
+        for px in data.chunks_exact(4) {
+            if px[0] < 240 {
+                dark_pixels += 1;
+            }
+        }
+
+        // A 5-letter word at 28pt covers hundreds of dark pixels in a
+        // 200×60 canvas. Anything under 50 means the text didn't draw.
+        assert!(
+            dark_pixels >= 50,
+            "text rasterization produced {dark_pixels} dark pixels; \
+             font fallback chain failed (no serif-family font resolvable). \
+             Check raster::fontdb() and your system's installed fonts."
+        );
     }
 }
