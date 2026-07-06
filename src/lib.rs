@@ -32,6 +32,7 @@ pub mod logging;
 pub mod markdown;
 pub mod notebook;
 pub mod raster;
+pub mod reading;
 pub mod render;
 pub mod retry;
 pub mod skills;
@@ -41,3 +42,5 @@ pub mod token_store;
 pub mod v6;
 
 pub use error::{Error, Result};
+pub use reading::{page_has_ink, page_to_markdown, render_page_png};
+pub use sync_v3::{DocBundle, PageContent};

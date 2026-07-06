@@ -98,6 +98,15 @@ pub struct RootState {
     pub entries: Vec<IndexEntry>,
 }
 
+/// The `{ hash, generation }` pointer `GET /sync/v3/root` returns. The
+/// hash names the root index blob; the generation is the optimistic-
+/// concurrency counter the server bumps on every change.
+#[derive(Debug, Deserialize)]
+struct RootPointer {
+    hash: String,
+    generation: i64,
+}
+
 /// Async client for the sync v3 endpoints.
 pub struct SyncClient {
     http: reqwest::Client,
@@ -132,10 +141,11 @@ impl SyncClient {
         Ok(h)
     }
 
-    /// `GET /sync/v3/root` and fetch the root index blob it points at.
-    pub async fn load_root(&self) -> Result<RootState> {
+    /// `GET /sync/v3/root` — just the pointer `{ hash, generation }`,
+    /// without downloading the root index blob it references.
+    async fn fetch_root_pointer(&self) -> Result<RootPointer> {
         let url = root_url();
-        tracing::debug!(method = "GET", url = %url, "sync_v3 load_root");
+        tracing::debug!(method = "GET", url = %url, "sync_v3 root pointer fetch");
         let resp = self
             .http
             .get(&url)
@@ -144,7 +154,7 @@ impl SyncClient {
             .await
             .map_err(Error::Network)?;
         let status = resp.status();
-        tracing::debug!(status = %status, "sync_v3 load_root response");
+        tracing::debug!(status = %status, "sync_v3 root pointer response");
         let body = resp.bytes().await.map_err(Error::Network)?;
         if !status.is_success() {
             return Err(Error::Api {
@@ -152,18 +162,31 @@ impl SyncClient {
                 body: String::from_utf8_lossy(&body).into_owned(),
             });
         }
-        #[derive(Deserialize)]
-        struct RootPointer {
-            hash: String,
-            generation: i64,
-        }
         let p: RootPointer = serde_json::from_slice(&body)?;
         tracing::debug!(
             root_hash = %p.hash,
             generation = p.generation,
             "sync_v3 root pointer"
         );
+        Ok(p)
+    }
 
+    /// Current root generation — one cheap HTTP call, no index download.
+    /// The generation increments on every cloud-side change, so consumers
+    /// polling for changes can compare it against their last-seen value
+    /// and skip the full list/fetch cycle when nothing moved.
+    pub async fn root_generation(&self) -> Result<u64> {
+        let p = self.fetch_root_pointer().await?;
+        // The server has never handed out a negative generation; treat one
+        // as a protocol violation rather than silently wrapping the cast.
+        u64::try_from(p.generation).map_err(|_| {
+            Error::InvalidResponse(format!("negative root generation {}", p.generation))
+        })
+    }
+
+    /// `GET /sync/v3/root` and fetch the root index blob it points at.
+    pub async fn load_root(&self) -> Result<RootState> {
+        let p = self.fetch_root_pointer().await?;
         let index_body = self.get_blob(&p.hash, "root.docSchema").await?;
         let (schema, entries) = parse_index(&index_body)?;
         Ok(RootState {
@@ -218,6 +241,116 @@ impl SyncClient {
             }
         });
         Ok(out)
+    }
+
+    /// Download every v6 `.rm` page blob for a document, in index order.
+    /// The inverse of the push path: root index → doc `.docSchema` → each
+    /// `<doc>/<page>.rm` blob. Returns raw v6 page bytes ready for `crate::v6`.
+    pub async fn download_document_pages(&self, doc_id: &str) -> Result<Vec<Vec<u8>>> {
+        let root = self.load_root().await?;
+        let entry = root
+            .entries
+            .iter()
+            .find(|e| e.id == doc_id)
+            .ok_or_else(|| Error::InvalidResponse(format!("doc {doc_id} not in root index")))?;
+        let doc_index = self
+            .get_blob(&entry.hash, &format!("{doc_id}.docSchema"))
+            .await?;
+        let (_schema, doc_entries) = parse_index(&doc_index)?;
+        let mut pages = Vec::new();
+        for e in doc_entries.iter().filter(|e| e.id.ends_with(".rm")) {
+            pages.push(self.get_blob(&e.hash, &e.id).await?);
+        }
+        Ok(pages)
+    }
+
+    /// Full content fetch for one document: root index → doc `.docSchema`
+    /// → page blobs, each parsed through [`crate::v6::parse`]. Pages come
+    /// back in the device's display order (from the `.content` blob's
+    /// `cPages.pages` list), falling back to doc-index order when the
+    /// `.content` blob is missing or unparseable.
+    ///
+    /// Returns `Error::Api { status: 404, .. }` when `uuid` isn't in the
+    /// root index, so callers can distinguish "unknown doc" from transport
+    /// failures.
+    pub async fn fetch_document(&self, uuid: &str) -> Result<DocBundle> {
+        let root = self.load_root().await?;
+        let entry = root
+            .entries
+            .iter()
+            .find(|e| e.id == uuid)
+            .ok_or_else(|| Error::Api {
+                status: 404,
+                body: format!("doc {uuid} not in root index"),
+            })?;
+        let doc_index = self
+            .get_blob(&entry.hash, &format!("{uuid}.docSchema"))
+            .await?;
+        let (_schema, doc_entries) = parse_index(&doc_index)?;
+
+        // Visible name from the `.metadata` blob — same path `rr ls` uses.
+        let meta_entry = doc_entries
+            .iter()
+            .find(|e| e.id.ends_with(".metadata"))
+            .ok_or_else(|| Error::InvalidResponse(format!("doc {uuid} has no .metadata entry")))?;
+        let meta_bytes = self.get_blob(&meta_entry.hash, &meta_entry.id).await?;
+        let meta: DocMetaBlob = serde_json::from_slice(&meta_bytes)
+            .map_err(|e| Error::InvalidResponse(format!("decode metadata for {uuid}: {e}")))?;
+
+        // Display order lives in `.content`, not the doc index (which is
+        // sorted by filename). Best-effort: an old or odd `.content` blob
+        // shouldn't make the whole fetch fail, so fall back to index order.
+        let page_order = match doc_entries.iter().find(|e| e.id.ends_with(".content")) {
+            Some(c) => match self.get_blob(&c.hash, &c.id).await {
+                Ok(bytes) => content_page_order(&bytes),
+                Err(e) => {
+                    tracing::warn!(doc = %uuid, error = %e, "fetch_document: .content fetch failed; using index order");
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+
+        // `.rm` entries are named `<doc>/<page-uuid>.rm`. Key them by page
+        // uuid so we can emit them in display order.
+        let rm_entries: Vec<&IndexEntry> =
+            doc_entries.iter().filter(|e| e.id.ends_with(".rm")).collect();
+        let ordered: Vec<&IndexEntry> = if page_order.is_empty() {
+            rm_entries.clone()
+        } else {
+            let mut by_page: std::collections::HashMap<&str, &IndexEntry> = rm_entries
+                .iter()
+                .filter_map(|e| Some((page_uuid_of(&e.id)?, *e)))
+                .collect();
+            let mut out: Vec<&IndexEntry> = page_order
+                .iter()
+                .filter_map(|pid| by_page.remove(pid.as_str()))
+                .collect();
+            // Any `.rm` blob the `.content` list didn't mention still gets
+            // fetched — better a page out of order than a page lost.
+            out.extend(rm_entries.iter().filter(|e| {
+                page_uuid_of(&e.id).map_or(true, |pid| page_order.iter().all(|p| p != pid))
+            }));
+            out
+        };
+
+        let mut pages = Vec::with_capacity(ordered.len());
+        for (i, e) in ordered.iter().enumerate() {
+            let bytes = self.get_blob(&e.hash, &e.id).await?;
+            let blocks = crate::v6::parse(&bytes)
+                .map_err(|err| Error::V6Format(format!("doc {uuid} page {}: {err}", e.id)))?;
+            pages.push(PageContent {
+                page_no: i as u32 + 1,
+                hash: e.hash.clone(),
+                blocks,
+            });
+        }
+
+        Ok(DocBundle {
+            uuid: uuid.to_string(),
+            visible_name: meta.visible_name.unwrap_or_default(),
+            pages,
+        })
     }
 
     /// For one root entry: GET its `.docSchema` index, find the entry whose
@@ -546,6 +679,59 @@ impl DocumentInfo {
     pub fn is_folder(&self) -> bool {
         self.doc_type == "CollectionType"
     }
+}
+
+/// One document's full parsed content, as returned by
+/// [`SyncClient::fetch_document`].
+#[derive(Debug, Clone)]
+pub struct DocBundle {
+    pub uuid: String,
+    pub visible_name: String,
+    /// Pages in display order, 1-based `page_no`.
+    pub pages: Vec<PageContent>,
+}
+
+/// One parsed page of a [`DocBundle`].
+#[derive(Debug, Clone)]
+pub struct PageContent {
+    pub page_no: u32,
+    /// reMarkable content-address hash of the page blob (hex). Stable
+    /// key for dedup: same hash ⇒ same content ⇒ never re-extract.
+    pub hash: String,
+    pub blocks: Vec<crate::v6::Block>,
+}
+
+/// Pull the display-order page-uuid list out of a `.content` blob.
+/// Handles both the modern `cPages.pages[].id` shape and the legacy
+/// flat `pages: [uuid, ...]` array. Returns empty on anything else —
+/// callers fall back to doc-index order.
+fn content_page_order(bytes: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    if let Some(pages) = v.pointer("/cPages/pages").and_then(|p| p.as_array()) {
+        return pages
+            .iter()
+            .filter_map(|p| p.get("id").and_then(|id| id.as_str()))
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(pages) = v.get("pages").and_then(|p| p.as_array()) {
+        return pages
+            .iter()
+            .filter_map(|p| p.as_str())
+            .map(str::to_owned)
+            .collect();
+    }
+    Vec::new()
+}
+
+/// `<doc-uuid>/<page-uuid>.rm` → `<page-uuid>`.
+fn page_uuid_of(entry_id: &str) -> Option<&str> {
+    entry_id
+        .rsplit_once('/')
+        .map(|(_, name)| name)
+        .and_then(|name| name.strip_suffix(".rm"))
 }
 
 /// Minimal view of a `.metadata` blob — only the fields `rr ls` needs.
@@ -884,6 +1070,31 @@ mod tests {
         // From RFC 3720 Appendix B.4: CRC32C of "123456789" is 0xE3069283.
         let v = crc32c::crc32c(b"123456789");
         assert_eq!(v, 0xE306_9283);
+    }
+
+    #[test]
+    fn content_page_order_reads_cpages_shape() {
+        let body = br#"{"cPages":{"pages":[{"id":"p-one"},{"id":"p-two"}]}}"#;
+        assert_eq!(content_page_order(body), vec!["p-one", "p-two"]);
+    }
+
+    #[test]
+    fn content_page_order_reads_legacy_flat_pages() {
+        let body = br#"{"pages":["a","b","c"]}"#;
+        assert_eq!(content_page_order(body), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn content_page_order_tolerates_garbage() {
+        assert!(content_page_order(b"not json").is_empty());
+        assert!(content_page_order(br#"{"pages": 7}"#).is_empty());
+    }
+
+    #[test]
+    fn page_uuid_of_strips_doc_prefix_and_rm_suffix() {
+        assert_eq!(page_uuid_of("doc-uuid/page-uuid.rm"), Some("page-uuid"));
+        assert_eq!(page_uuid_of("doc-uuid/page.metadata"), None);
+        assert_eq!(page_uuid_of("no-slash.rm"), None);
     }
 
     #[test]
