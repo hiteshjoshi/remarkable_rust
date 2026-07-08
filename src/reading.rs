@@ -15,7 +15,8 @@ use crate::error::Result;
 use crate::render::scene::order_items_by_links_no_orphans;
 use crate::sync_v3::PageContent;
 use crate::v6::blocks::{Block, ParagraphStyle, RootTextBlock, TextItemValue};
-use crate::v6::stream::CrdtId;
+use crate::v6::reader::TaggedReader;
+use crate::v6::stream::{CrdtId, TagType};
 
 /// How a single page's content sorts. Folds the two per-page signals
 /// [`page_has_ink`] (live strokes) and [`page_to_markdown`] (typed text):
@@ -91,16 +92,42 @@ pub fn classify(pages: &[PageContent]) -> ContentKind {
     }
 }
 
-/// Typed-text extraction: walk a page's [`RootTextBlock`] back to
-/// markdown. Returns `None` when the page has no typed text (no
-/// `RootText` block, or one whose resolved text is blank).
+/// Extractable text for a page, as markdown. Folds two on-page sources:
 ///
-/// Style mapping is the inverse of `markdown_to_root_text`:
+/// 1. **Typed text** — a [`RootTextBlock`], the inverse of
+///    `markdown_to_root_text`. This is what the Type tool and remarkdown's
+///    push path write.
+/// 2. **Imported-document text** — [`SceneGlyphItem`](0x03) glyph ranges.
+///    When you import a PDF/EPUB (or any doc the reMarkable renders in its
+///    reader) the selectable/highlighted text lives in glyph-range blocks,
+///    *not* in a `RootTextBlock`. Before this was folded in, imported docs
+///    read back as text-less (`None`) even when they were full of text, so
+///    the pipeline produced an image with zero extracted text.
+///
+/// Returns `None` only when the page has neither source (no typed text and
+/// no glyph text). A page with both yields typed text first, then the
+/// glyph text, separated by a blank line.
+///
+/// Style mapping for typed text is the inverse of `markdown_to_root_text`:
 /// `Heading` → `#`, `Bold` → `###` (the push path maps `#`/`##` to
 /// `Heading` and `###`+ to `Bold`, so `##` round-trips to `#` — same
 /// visual size on the device). Checkbox styles, which the push path
 /// never emits but the device does, become task-list items.
 pub fn page_to_markdown(blocks: &[Block]) -> Option<String> {
+    let typed = root_text_markdown(blocks);
+    let glyphs = glyph_markdown(blocks);
+    match (typed, glyphs) {
+        (Some(t), Some(g)) => Some(format!("{t}\n\n{g}")),
+        (Some(t), None) => Some(t),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    }
+}
+
+/// Typed-text half of [`page_to_markdown`]: the page's [`RootTextBlock`]
+/// back to markdown, or `None` when there's no `RootText` block or its
+/// resolved text is blank.
+fn root_text_markdown(blocks: &[Block]) -> Option<String> {
     let rt = blocks.iter().find_map(|b| match b {
         Block::RootText(rt) => Some(rt),
         _ => None,
@@ -127,6 +154,83 @@ pub fn page_to_markdown(blocks: &[Block]) -> Option<String> {
         out.push_str(text);
     }
     Some(out)
+}
+
+/// Imported-document-text half of [`page_to_markdown`]: gather every
+/// [`SceneGlyphItem`](0x03) glyph range's text in scene order, one markdown
+/// paragraph per range. `None` when the page carries no (non-blank) glyph
+/// text.
+///
+/// Glyph blocks are stashed as [`Block::Raw`] (we don't model the type for
+/// the *write* path — imported docs are read-only for us), so we re-parse
+/// the raw payload here on the read side. A single malformed glyph is
+/// skipped rather than sinking the whole page's extraction.
+fn glyph_markdown(blocks: &[Block]) -> Option<String> {
+    let mut ranges: Vec<String> = Vec::new();
+    for b in blocks {
+        if let Block::Raw {
+            block_type: 0x03,
+            payload,
+            ..
+        } = b
+        {
+            if let Some(text) = glyph_text(payload) {
+                if !text.trim().is_empty() {
+                    ranges.push(text);
+                }
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    Some(ranges.join("\n\n"))
+}
+
+/// Decode the highlighted/selectable text out of one `SceneGlyphItem`
+/// (0x03) raw payload. Layout (rmscene `scene_stream.py`, shared
+/// SceneItemBlock framing + `glyph_range_from_stream`):
+///
+///   tag 1..4: parent/item/left/right CrdtIds
+///   tag 5:    deleted_length int
+///   tag 6:    value subblock — u8 item_type (0x01) then the glyph range:
+///             tag 2 start (optional), tag 3 length (optional),
+///             tag 4 color, **tag 5 the UTF-8 text**, …
+///
+/// We only need the text; everything after it (rectangles, rgba) is left
+/// unread. `None` for a tombstoned glyph (no value subblock) or any decode
+/// error.
+fn glyph_text(payload: &[u8]) -> Option<String> {
+    let mut r = TaggedReader::new(payload);
+    r.read_id(1).ok()?; // parent_id
+    r.read_id(2).ok()?; // item_id
+    r.read_id(3).ok()?; // left_id
+    r.read_id(4).ok()?; // right_id
+    r.read_u32(5).ok()?; // deleted_length
+    if !r.has_subblock(6) {
+        return None; // tombstoned glyph — no geometry, no text
+    }
+    r.read_subblock(6, |sub| {
+        let item_type = sub.stream.read_u8()?;
+        if item_type != 0x01 {
+            return Err(crate::error::Error::V6Format(format!(
+                "SceneGlyphItem value subblock has item_type 0x{item_type:02X}, expected 0x01"
+            )));
+        }
+        // start / length / color all precede the text and are all Byte4
+        // ints; start and length are optional (dropped since fw 3.6).
+        if sub.has_tag(2, TagType::Byte4) {
+            sub.read_u32(2)?;
+        }
+        if sub.has_tag(3, TagType::Byte4) {
+            sub.read_u32(3)?;
+        }
+        if sub.has_tag(4, TagType::Byte4) {
+            sub.read_u32(4)?;
+        }
+        sub.read_string(5)
+    })
+    .ok()
 }
 
 /// True if the page has live ink strokes ([`Block::SceneLineItem`] with
@@ -254,9 +358,35 @@ mod tests {
     use crate::v6::blocks::{Line, Point, SceneLineItemBlock, TextItem};
     use crate::v6::markdown::markdown_to_root_text;
     use crate::v6::stream::LwwValue;
+    use crate::v6::writer::TaggedWriter;
 
     fn text_block(rt: RootTextBlock) -> Vec<Block> {
         vec![Block::RootText(rt)]
+    }
+
+    /// Build a `SceneGlyphItem` (0x03) block carrying `text`, stashed as
+    /// `Block::Raw` exactly the way the v6 parser leaves it. Mirrors
+    /// rmscene's `glyph_range_to_stream` for the fields we read.
+    fn glyph_block(text: &str) -> Block {
+        let mut w = TaggedWriter::new();
+        w.write_id(1, CrdtId::ZERO); // parent_id
+        w.write_id(2, CrdtId::ZERO); // item_id
+        w.write_id(3, CrdtId::ZERO); // left_id
+        w.write_id(4, CrdtId::ZERO); // right_id
+        w.write_u32_tagged(5, 0); // deleted_length
+        w.write_subblock(6, |w| {
+            w.write_raw_u8(0x01); // item_type = glyph
+            w.write_u32_tagged(4, 0); // color
+            w.write_string(5, text)?; // the highlighted text
+            Ok(())
+        })
+        .unwrap();
+        Block::Raw {
+            block_type: 0x03,
+            min_version: 0,
+            current_version: 0,
+            payload: w.into_bytes(),
+        }
     }
 
     fn stroke_block(points: Vec<(f32, f32)>) -> Block {
@@ -401,6 +531,54 @@ mod tests {
             page_to_markdown(&text_block(rt)).as_deref(),
             Some("hello **bold**")
         );
+    }
+
+    #[test]
+    fn glyph_text_extracts_imported_document_text() {
+        // An imported PDF/EPUB page: text lives in glyph ranges, no
+        // RootText, no strokes. Before glyph folding this read back as
+        // None (text-less) even though the page is full of text.
+        let page = vec![
+            glyph_block("The reMarkable uses electronic paper"),
+            glyph_block("Codex is based on Linux."),
+        ];
+        assert_eq!(
+            page_to_markdown(&page).as_deref(),
+            Some("The reMarkable uses electronic paper\n\nCodex is based on Linux.")
+        );
+        // Glyph text is not ink — it's extractable, so no PNG/OCR needed.
+        assert!(!page_has_ink(&page));
+        assert_eq!(page_kind(&page), PageKind::Typed);
+    }
+
+    #[test]
+    fn glyph_text_folds_after_typed_text_when_both_present() {
+        let mut page = text_block(markdown_to_root_text("typed body"));
+        page.push(glyph_block("a highlight"));
+        assert_eq!(
+            page_to_markdown(&page).as_deref(),
+            Some("typed body\n\na highlight")
+        );
+    }
+
+    #[test]
+    fn blank_and_tombstoned_glyphs_do_not_produce_text() {
+        // Whitespace-only glyph → ignored.
+        assert_eq!(page_to_markdown(&[glyph_block("   ")]), None);
+        // Tombstoned glyph: framing present but no value subblock (tag 6).
+        let mut w = TaggedWriter::new();
+        w.write_id(1, CrdtId::ZERO);
+        w.write_id(2, CrdtId::ZERO);
+        w.write_id(3, CrdtId::ZERO);
+        w.write_id(4, CrdtId::ZERO);
+        w.write_u32_tagged(5, 1);
+        let tombstone = Block::Raw {
+            block_type: 0x03,
+            min_version: 0,
+            current_version: 0,
+            payload: w.into_bytes(),
+        };
+        assert_eq!(page_to_markdown(&[tombstone]), None);
     }
 
     #[test]
