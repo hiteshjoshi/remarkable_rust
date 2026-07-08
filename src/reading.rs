@@ -13,8 +13,83 @@
 
 use crate::error::Result;
 use crate::render::scene::order_items_by_links_no_orphans;
+use crate::sync_v3::PageContent;
 use crate::v6::blocks::{Block, ParagraphStyle, RootTextBlock, TextItemValue};
 use crate::v6::stream::CrdtId;
+
+/// How a single page's content sorts. Folds the two per-page signals
+/// [`page_has_ink`] (live strokes) and [`page_to_markdown`] (typed text):
+/// a page can be one, the other, both, or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageKind {
+    /// No typed text and no live strokes.
+    Empty,
+    /// Typed text only — pushed-from-markdown pages land here.
+    Typed,
+    /// Live strokes only — pure handwriting.
+    Handwritten,
+    /// Both typed text and strokes on the same page.
+    Mixed,
+}
+
+/// Document-level content classification — the fold of every page's
+/// [`PageKind`]. Fulfils the `notebook::classify` slot in
+/// `docs/RR_CONTRACT.md §4` (implemented here in `reading` next to the
+/// per-page helpers it folds, rather than in `notebook`, whose `Bundle`
+/// is the *push* type; the read path speaks [`PageContent`]).
+///
+/// PDF/EPUB inputs are out of scope — the caller checks file type before
+/// classifying — so this enum stays smaller than the contract's draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContentKind {
+    /// Every content-bearing page is typed text.
+    Typed,
+    /// Every content-bearing page is handwriting.
+    Handwritten,
+    /// A mix — some typed, some handwritten, or pages that carry both.
+    Mixed,
+    /// No content-bearing pages at all.
+    Unknown,
+}
+
+/// Classify one page from its blocks. Pure fold of [`page_has_ink`] and
+/// [`page_to_markdown`] — the same two signals the cloud read path
+/// already computes per page.
+pub fn page_kind(blocks: &[Block]) -> PageKind {
+    let ink = page_has_ink(blocks);
+    let typed = page_to_markdown(blocks).is_some();
+    match (typed, ink) {
+        (true, true) => PageKind::Mixed,
+        (true, false) => PageKind::Typed,
+        (false, true) => PageKind::Handwritten,
+        (false, false) => PageKind::Empty,
+    }
+}
+
+/// Classify a whole document by folding [`page_kind`] over its pages.
+/// `Empty` pages don't sway the result; a doc that mixes typed-only and
+/// handwritten-only pages (or has any single `Mixed` page) is `Mixed`.
+pub fn classify(pages: &[PageContent]) -> ContentKind {
+    let mut has_typed = false;
+    let mut has_ink = false;
+    for p in pages {
+        match page_kind(&p.blocks) {
+            PageKind::Typed => has_typed = true,
+            PageKind::Handwritten => has_ink = true,
+            PageKind::Mixed => {
+                has_typed = true;
+                has_ink = true;
+            }
+            PageKind::Empty => {}
+        }
+    }
+    match (has_typed, has_ink) {
+        (true, true) => ContentKind::Mixed,
+        (true, false) => ContentKind::Typed,
+        (false, true) => ContentKind::Handwritten,
+        (false, false) => ContentKind::Unknown,
+    }
+}
 
 /// Typed-text extraction: walk a page's [`RootTextBlock`] back to
 /// markdown. Returns `None` when the page has no typed text (no
@@ -341,6 +416,60 @@ mod tests {
         mixed.push(stroke_block(vec![(0.0, 0.0), (2.0, 2.0)]));
         assert!(page_has_ink(&mixed));
         assert!(!page_has_ink(&[]));
+    }
+
+    fn page(page_no: u32, blocks: Vec<Block>) -> PageContent {
+        PageContent { page_no, hash: format!("h{page_no}"), blocks }
+    }
+
+    #[test]
+    fn page_kind_sorts_the_four_cases() {
+        let typed = text_block(markdown_to_root_text("hello"));
+        let ink = vec![stroke_block(vec![(0.0, 0.0), (1.0, 1.0)])];
+        let mut mixed = text_block(markdown_to_root_text("hello"));
+        mixed.push(stroke_block(vec![(0.0, 0.0), (2.0, 2.0)]));
+
+        assert_eq!(page_kind(&typed), PageKind::Typed);
+        assert_eq!(page_kind(&ink), PageKind::Handwritten);
+        assert_eq!(page_kind(&mixed), PageKind::Mixed);
+        assert_eq!(page_kind(&[]), PageKind::Empty);
+    }
+
+    #[test]
+    fn classify_folds_pages_to_content_kind() {
+        let typed = || text_block(markdown_to_root_text("hello"));
+        let ink = || vec![stroke_block(vec![(0.0, 0.0), (1.0, 1.0)])];
+
+        // All typed → Typed.
+        assert_eq!(
+            classify(&[page(1, typed()), page(2, typed())]),
+            ContentKind::Typed
+        );
+        // All ink → Handwritten.
+        assert_eq!(
+            classify(&[page(1, ink()), page(2, ink())]),
+            ContentKind::Handwritten
+        );
+        // Typed page + handwritten page → Mixed.
+        assert_eq!(
+            classify(&[page(1, typed()), page(2, ink())]),
+            ContentKind::Mixed
+        );
+        // A single both-on-one-page → Mixed.
+        let mut both = text_block(markdown_to_root_text("hi"));
+        both.push(stroke_block(vec![(0.0, 0.0), (2.0, 2.0)]));
+        assert_eq!(classify(&[page(1, both)]), ContentKind::Mixed);
+        // Empty pages don't sway; nothing content-bearing → Unknown.
+        assert_eq!(
+            classify(&[page(1, Vec::new()), page(2, Vec::new())]),
+            ContentKind::Unknown
+        );
+        assert_eq!(classify(&[]), ContentKind::Unknown);
+        // Empty page alongside a typed page → Typed (empty ignored).
+        assert_eq!(
+            classify(&[page(1, Vec::new()), page(2, typed())]),
+            ContentKind::Typed
+        );
     }
 
     #[test]
