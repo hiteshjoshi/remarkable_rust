@@ -257,8 +257,10 @@ impl SyncClient {
             .get_blob(&entry.hash, &format!("{doc_id}.docSchema"))
             .await?;
         let (_schema, doc_entries) = parse_index(&doc_index)?;
+        // Only real page blobs — auxiliary `.rm` files like `toc.rm` aren't
+        // v6 and must not be handed to `crate::v6` by callers.
         let mut pages = Vec::new();
-        for e in doc_entries.iter().filter(|e| e.id.ends_with(".rm")) {
+        for e in select_page_entries(&doc_entries, &[]) {
             pages.push(self.get_blob(&e.hash, &e.id).await?);
         }
         Ok(pages)
@@ -311,38 +313,36 @@ impl SyncClient {
             None => Vec::new(),
         };
 
-        // `.rm` entries are named `<doc>/<page-uuid>.rm`. Key them by page
-        // uuid so we can emit them in display order.
-        let rm_entries: Vec<&IndexEntry> =
-            doc_entries.iter().filter(|e| e.id.ends_with(".rm")).collect();
-        let ordered: Vec<&IndexEntry> = if page_order.is_empty() {
-            rm_entries.clone()
-        } else {
-            let mut by_page: std::collections::HashMap<&str, &IndexEntry> = rm_entries
-                .iter()
-                .filter_map(|e| Some((page_uuid_of(&e.id)?, *e)))
-                .collect();
-            let mut out: Vec<&IndexEntry> = page_order
-                .iter()
-                .filter_map(|pid| by_page.remove(pid.as_str()))
-                .collect();
-            // Any `.rm` blob the `.content` list didn't mention still gets
-            // fetched — better a page out of order than a page lost.
-            out.extend(rm_entries.iter().filter(|e| {
-                page_uuid_of(&e.id).map_or(true, |pid| page_order.iter().all(|p| p != pid))
-            }));
-            out
-        };
+        // Pick which blobs are actual drawable pages to parse, in display
+        // order. Auxiliary `.rm` files (notably `toc.rm`) are excluded here
+        // so they never reach the v6 parser.
+        let ordered = select_page_entries(&doc_entries, &page_order);
 
         let mut pages = Vec::with_capacity(ordered.len());
         for (i, e) in ordered.iter().enumerate() {
             let bytes = self.get_blob(&e.hash, &e.id).await?;
-            let blocks = crate::v6::parse(&bytes)
-                .map_err(|err| Error::V6Format(format!("doc {uuid} page {}: {err}", e.id)))?;
+            // A single unparseable page must NOT fail the whole document —
+            // the user should still read every page that does decode. On a
+            // parse error, log it and emit an empty placeholder page flagged
+            // `parse_failed` rather than propagating the error.
+            let (blocks, parse_failed) = match crate::v6::parse(&bytes) {
+                Ok(blocks) => (blocks, false),
+                Err(err) => {
+                    tracing::warn!(
+                        doc = %uuid,
+                        page = %e.id,
+                        page_no = i as u32 + 1,
+                        error = %err,
+                        "fetch_document: page parse failed; emitting empty placeholder page"
+                    );
+                    (Vec::new(), true)
+                }
+            };
             pages.push(PageContent {
                 page_no: i as u32 + 1,
                 hash: e.hash.clone(),
                 blocks,
+                parse_failed,
             });
         }
 
@@ -699,6 +699,11 @@ pub struct PageContent {
     /// key for dedup: same hash ⇒ same content ⇒ never re-extract.
     pub hash: String,
     pub blocks: Vec<crate::v6::Block>,
+    /// True when this page's blob failed to parse as v6 lines-format. The
+    /// blob was fetched but couldn't be decoded, so [`blocks`] is empty and
+    /// the page is a placeholder: a single bad page never sinks the whole
+    /// document fetch. Downstream OCR/markdown treats it as a blank page.
+    pub parse_failed: bool,
 }
 
 /// Pull the display-order page-uuid list out of a `.content` blob.
@@ -726,12 +731,71 @@ fn content_page_order(bytes: &[u8]) -> Vec<String> {
     Vec::new()
 }
 
+/// Choose the drawable-page blobs to parse, in display order.
+///
+/// `.rm` entries are named `<doc>/<page-uuid>.rm`. Only real *page* blobs
+/// are v6 lines-format; auxiliary `.rm` files (notably `toc.rm`, a
+/// table-of-contents blob) share the extension but are NOT v6, so feeding
+/// them to [`crate::v6::parse`] reads a garbage `payload_len` and errors.
+/// Real pages are named with a reMarkable page UUID, so we restrict to
+/// UUID-named `.rm` entries — and, when the `.content` page list is
+/// available, order by it (that list never mentions `toc.rm`).
+fn select_page_entries<'a>(
+    doc_entries: &'a [IndexEntry],
+    page_order: &[String],
+) -> Vec<&'a IndexEntry> {
+    let rm_entries: Vec<&IndexEntry> = doc_entries
+        .iter()
+        .filter(|e| e.id.ends_with(".rm"))
+        .filter(|e| page_uuid_of(&e.id).is_some_and(looks_like_page_uuid))
+        .collect();
+
+    if page_order.is_empty() {
+        // No display order (missing/odd `.content`): every UUID-named page
+        // blob, in doc-index order.
+        return rm_entries;
+    }
+
+    let mut by_page: std::collections::HashMap<&str, &IndexEntry> = rm_entries
+        .iter()
+        .filter_map(|e| Some((page_uuid_of(&e.id)?, *e)))
+        .collect();
+    let mut out: Vec<&IndexEntry> = page_order
+        .iter()
+        .filter_map(|pid| by_page.remove(pid.as_str()))
+        .collect();
+    // A genuine page the `.content` list forgot still gets fetched — better
+    // a page out of order than a page lost. `rm_entries` is already
+    // restricted to UUID-named blobs, so this can't pull in `toc.rm`.
+    out.extend(
+        rm_entries
+            .iter()
+            .copied()
+            .filter(|e| page_uuid_of(&e.id).is_some_and(|pid| page_order.iter().all(|p| p != pid))),
+    );
+    out
+}
+
 /// `<doc-uuid>/<page-uuid>.rm` → `<page-uuid>`.
 fn page_uuid_of(entry_id: &str) -> Option<&str> {
     entry_id
         .rsplit_once('/')
         .map(|(_, name)| name)
         .and_then(|name| name.strip_suffix(".rm"))
+}
+
+/// Does `s` look like a reMarkable page UUID (`8-4-4-4-12` lowercase hex)?
+/// Drawable pages are named with one; auxiliary `.rm` blobs like `toc.rm`
+/// are not, so this is how we keep non-page files out of the v6 parser.
+fn looks_like_page_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, &c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    })
 }
 
 /// Minimal view of a `.metadata` blob — only the fields `rr ls` needs.
@@ -1095,6 +1159,96 @@ mod tests {
         assert_eq!(page_uuid_of("doc-uuid/page-uuid.rm"), Some("page-uuid"));
         assert_eq!(page_uuid_of("doc-uuid/page.metadata"), None);
         assert_eq!(page_uuid_of("no-slash.rm"), None);
+    }
+
+    fn entry(id: &str) -> IndexEntry {
+        IndexEntry {
+            hash: format!("hash-of-{id}"),
+            id: id.to_string(),
+            subfiles: 0,
+            size: 1,
+        }
+    }
+
+    const DOC: &str = "d5406b68-c71d-4677-bc8b-919800c88d00";
+    const P1: &str = "11111111-1111-4111-8111-111111111111";
+    const P2: &str = "22222222-2222-4222-8222-222222222222";
+
+    #[test]
+    fn looks_like_page_uuid_accepts_uuids_rejects_aux_names() {
+        assert!(looks_like_page_uuid(DOC));
+        assert!(looks_like_page_uuid(P1));
+        // `toc.rm` yields "toc" — not a UUID.
+        assert!(!looks_like_page_uuid("toc"));
+        assert!(!looks_like_page_uuid(""));
+        assert!(!looks_like_page_uuid("11111111-1111-4111-8111-11111111111")); // 35 chars
+        assert!(!looks_like_page_uuid(
+            "zzzzzzzz-1111-4111-8111-111111111111"
+        )); // non-hex
+    }
+
+    #[test]
+    fn select_page_entries_excludes_toc_rm() {
+        // Doc file set includes a real page plus an auxiliary `toc.rm`.
+        let doc_entries = vec![
+            entry(&format!("{DOC}.metadata")),
+            entry(&format!("{DOC}.content")),
+            entry(&format!("{DOC}/toc.rm")),
+            entry(&format!("{DOC}/{P1}.rm")),
+        ];
+        // No `.content` page order → falls back to UUID-named page blobs.
+        let selected = select_page_entries(&doc_entries, &[]);
+        let ids: Vec<&str> = selected.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec![format!("{DOC}/{P1}.rm").as_str()]);
+        // toc.rm is never selected, so it never reaches the v6 parser.
+        assert!(!ids.iter().any(|id| id.ends_with("toc.rm")));
+    }
+
+    #[test]
+    fn select_page_entries_orders_by_content_and_still_drops_toc() {
+        let doc_entries = vec![
+            entry(&format!("{DOC}/{P2}.rm")),
+            entry(&format!("{DOC}/toc.rm")),
+            entry(&format!("{DOC}/{P1}.rm")),
+        ];
+        // `.content` lists P1 then P2; toc.rm is (as always) absent from it.
+        let order = vec![P1.to_string(), P2.to_string()];
+        let selected = select_page_entries(&doc_entries, &order);
+        let ids: Vec<&str> = selected.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("{DOC}/{P1}.rm").as_str(),
+                format!("{DOC}/{P2}.rm").as_str(),
+            ]
+        );
+        assert!(!ids.iter().any(|id| id.ends_with("toc.rm")));
+    }
+
+    #[test]
+    fn select_page_entries_keeps_page_missing_from_content() {
+        // A real page P2 the `.content` list forgot is still fetched.
+        let doc_entries = vec![
+            entry(&format!("{DOC}/{P1}.rm")),
+            entry(&format!("{DOC}/{P2}.rm")),
+            entry(&format!("{DOC}/toc.rm")),
+        ];
+        let order = vec![P1.to_string()];
+        let selected = select_page_entries(&doc_entries, &order);
+        let ids: Vec<&str> = selected.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().any(|id| id.ends_with(&format!("{P2}.rm"))));
+        assert!(!ids.iter().any(|id| id.ends_with("toc.rm")));
+    }
+
+    #[test]
+    fn non_page_rm_bytes_fail_v6_parse_but_are_recoverable() {
+        // The resilience contract: a non-v6 `.rm` blob (what `toc.rm` would
+        // be) fails `v6::parse` — the guard/decoder rejects it rather than
+        // allocating gigabytes — and `fetch_document` swallows that into an
+        // empty `parse_failed` page instead of erroring the whole doc.
+        let garbage = b"this is not a reMarkable v6 lines file at all";
+        assert!(crate::v6::parse(garbage).is_err());
     }
 
     #[test]
