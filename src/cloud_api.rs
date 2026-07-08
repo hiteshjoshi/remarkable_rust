@@ -27,17 +27,35 @@ use crate::error::{Error, Result};
 const DEFAULT_SOURCE: &str = "RoR-Browser";
 const DEFAULT_ORIENTATION: &str = "portrait";
 
-/// Default base URL when no tectonic claim is available.
+/// The bare sync host. It serves the low-level `/sync/v3` blob protocol
+/// (see `sync_v3.rs`) but **not** the high-level `/doc/v2` Document API,
+/// so it must never be used as a doc/v2 base URL — doing so answers 401
+/// (surfaced as [`Error::AuthExpired`]) even for a perfectly valid token.
+/// Kept public for reference/back-compat only.
 pub const DEFAULT_BASE_URL: &str = "https://internal.cloud.remarkable.com";
+
+/// Region to assume when a user token carries no `tectonic` claim. The
+/// doc/v2 Document API is served exclusively by the regional tectonic
+/// frontends, so a missing claim must still resolve to one of them (not
+/// the bare sync host). reMarkable accounts skew EU, so we default there.
+pub const DEFAULT_TECTONIC_REGION: &str = "eu";
 const TECTONIC_TEMPLATE: &str = "https://web.{}.tectonic.remarkable.com";
 
-/// Resolve the per-user base URL using the JWT's `tectonic` claim.
+/// Resolve the per-user doc/v2 base URL using the JWT's `tectonic` claim.
 /// Mirrors `resolveCloudWebHost` in the extension (`utils/config.ts`).
+///
+/// A present claim (`eu`, `us`, …) selects that region's frontend; a
+/// missing or blank claim falls back to [`DEFAULT_TECTONIC_REGION`].
+/// The fallback deliberately does **not** use [`DEFAULT_BASE_URL`]: that
+/// bare sync host does not serve doc/v2 and would 401 every folder
+/// list/create for tokens without a tectonic claim, while the same
+/// token's sync/v3 list/fetch keep working.
 pub fn resolve_base_url(tectonic: Option<&str>) -> String {
-    match tectonic.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => TECTONIC_TEMPLATE.replace("{}", t),
-        None => DEFAULT_BASE_URL.to_owned(),
-    }
+    let region = tectonic
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(DEFAULT_TECTONIC_REGION);
+    TECTONIC_TEMPLATE.replace("{}", region)
 }
 
 /// A document or folder. Unifies the two response shapes the cloud returns:
@@ -394,9 +412,26 @@ mod tests {
             resolve_base_url(Some("us")),
             "https://web.us.tectonic.remarkable.com"
         );
-        assert_eq!(resolve_base_url(None), DEFAULT_BASE_URL);
-        assert_eq!(resolve_base_url(Some("")), DEFAULT_BASE_URL);
-        assert_eq!(resolve_base_url(Some("  ")), DEFAULT_BASE_URL);
+
+        // A missing/blank tectonic claim must still resolve to a *doc/v2*
+        // host (a regional tectonic frontend), never the bare sync host —
+        // otherwise folder list/create 401s for tokens without the claim
+        // even though the same token's sync/v3 calls succeed.
+        let default_host = "https://web.eu.tectonic.remarkable.com";
+        assert_eq!(resolve_base_url(None), default_host);
+        assert_eq!(resolve_base_url(Some("")), default_host);
+        assert_eq!(resolve_base_url(Some("  ")), default_host);
+
+        // Guard against regressing to the sync host, which does not serve
+        // the doc/v2 Document API.
+        for t in [None, Some(""), Some("  ")] {
+            assert_ne!(
+                resolve_base_url(t),
+                DEFAULT_BASE_URL,
+                "doc/v2 base must not fall back to the sync-only host"
+            );
+        }
+        assert!(resolve_base_url(None).starts_with("https://web."));
     }
 
     #[test]
