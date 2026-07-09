@@ -374,6 +374,20 @@ impl SyncClient {
         let meta: DocMetaBlob = serde_json::from_slice(&meta_bytes)
             .map_err(|e| Error::InvalidResponse(format!("decode metadata for {doc_id}: {e}")))?;
 
+        // Derive the file format from the doc's component files (already in
+        // hand — no extra fetch). A `.pdf`/`.epub` component means an
+        // imported book/document; otherwise it's a native notebook whose
+        // pages are `<doc>/<n>.rm` blobs. Folders have neither and read as
+        // "notebook", but callers key on doc_type for folders anyway.
+        let file_type = if doc_entries.iter().any(|e| e.id.ends_with(".pdf")) {
+            "pdf"
+        } else if doc_entries.iter().any(|e| e.id.ends_with(".epub")) {
+            "epub"
+        } else {
+            "notebook"
+        }
+        .to_string();
+
         // The cloud stores soft-deletes with `deleted: true` but still keeps
         // them in the root index for a while. Surface them as a separate
         // field so callers can filter (we hide them in `rr ls`).
@@ -383,6 +397,7 @@ impl SyncClient {
             doc_type: meta.type_field.unwrap_or_default(),
             parent: meta.parent.filter(|p| !p.is_empty()),
             deleted: meta.deleted.unwrap_or(false),
+            file_type,
         })
     }
 
@@ -673,6 +688,13 @@ pub struct DocumentInfo {
     pub doc_type: String,
     pub parent: Option<String>,
     pub deleted: bool,
+    /// The underlying document format, derived from the doc's component
+    /// files: `"pdf"` (has a `.pdf`), `"epub"` (has an `.epub`), or
+    /// `"notebook"` (native `.rm` handwriting/typed — the only format whose
+    /// content we can currently read). Empty for folders. Lets callers
+    /// index only readable formats instead of imported books/planners whose
+    /// content lives in a source file we don't parse.
+    pub file_type: String,
 }
 
 impl DocumentInfo {
