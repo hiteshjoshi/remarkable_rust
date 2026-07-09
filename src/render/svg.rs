@@ -227,14 +227,25 @@ fn emit_svg(plan: &LayoutPlan<'_>) -> String {
         out,
         r#"  <g fill="none" stroke-linecap="round" stroke-linejoin="round">"#
     );
-    for s in &plan.live {
-        // `live_line_items` filters to `s.line.is_some()`, but rely on
-        // an `if let` here rather than `.expect()` so any future
-        // refactor that loosens that filter degrades to "skip stroke"
-        // instead of panicking on real user data.
-        let Some(line) = s.line.as_ref() else { continue };
-        let (dx, dy) = plan.scene.stroke_offset(s.parent_id);
-        write_stroke(&mut out, line, dx, dy, &plan.opts);
+    // Two passes so highlighter ink reads as a background wash instead of
+    // a solid bar blanking out the writing: pass 1 lays down the
+    // highlighter/shader strokes, pass 2 draws pen ink on top. Rendered in
+    // plain document order a highlight drawn *after* a header lands over
+    // the words and hides exactly the text an OCR/vision model needs. File
+    // order is preserved within each pass.
+    for highlighter_pass in [true, false] {
+        for s in &plan.live {
+            // `live_line_items` filters to `s.line.is_some()`, but rely on
+            // an `if let` here rather than `.expect()` so any future
+            // refactor that loosens that filter degrades to "skip stroke"
+            // instead of panicking on real user data.
+            let Some(line) = s.line.as_ref() else { continue };
+            if is_highlighter(line) != highlighter_pass {
+                continue;
+            }
+            let (dx, dy) = plan.scene.stroke_offset(s.parent_id);
+            write_stroke(&mut out, line, dx, dy, &plan.opts);
+        }
     }
     let _ = writeln!(out, "  </g>");
     let _ = writeln!(out, "</svg>");
@@ -259,8 +270,15 @@ fn write_stroke(out: &mut String, line: &Line, dx: f32, dy: f32, opts: &SvgOptio
     let width = pen_width(line, opts);
     let _ = write!(
         out,
-        r#"    <polyline stroke="{color}" stroke-width="{width:.3}" points=""#
+        r#"    <polyline stroke="{color}" stroke-width="{width:.3}""#
     );
+    // Highlighter ink is drawn first (see `emit_svg`) and kept translucent
+    // so the pen strokes painted over it in the second pass stay legible
+    // even where the highlight overlaps them.
+    if is_highlighter(line) {
+        out.push_str(r#" stroke-opacity="0.4""#);
+    }
+    out.push_str(r#" points=""#);
     for (i, p) in line.points.iter().enumerate() {
         if i > 0 {
             out.push(' ');
@@ -269,6 +287,18 @@ fn write_stroke(out: &mut String, line: &Line, dx: f32, dy: f32, opts: &SvgOptio
     }
     out.push_str(r#""/>"#);
     out.push('\n');
+}
+
+/// True for highlighter-class tools whose ink must be laid down *behind*
+/// the pen strokes (as a translucent background wash) rather than on top.
+///
+/// Tool ids follow rmscene's `Pen` enum: `HIGHLIGHTER_1` = 5,
+/// `HIGHLIGHTER_2` = 18 (the two highlighter variants), plus the broad
+/// translucent `SHADER` = 23. Drawn opaque and in document order these
+/// blot out any writing underneath — the exact text an OCR/vision model
+/// is trying to read.
+fn is_highlighter(line: &Line) -> bool {
+    matches!(line.tool, 5 | 18 | 23)
 }
 
 /// Map an rM color enum value (rmscene `PenColor`) to a CSS color string.
@@ -408,6 +438,61 @@ mod tests {
         assert!(svg.contains("20.000,3.000"));
         // Black fineliner.
         assert!(svg.contains(r##"stroke="#000000""##));
+    }
+
+    fn line_item(tool: u32, color: u32, pts: Vec<(f32, f32)>) -> Block {
+        Block::SceneLineItem(crate::v6::blocks::SceneLineItemBlock {
+            min_version: 2,
+            current_version: 2,
+            parent_id: CrdtId::ZERO,
+            item_id: CrdtId::ZERO,
+            left_id: CrdtId::ZERO,
+            right_id: CrdtId::ZERO,
+            deleted_length: 0,
+            line: Some(line_at(tool, color, pts)),
+            raw_payload: vec![],
+            extra_data: vec![],
+        })
+    }
+
+    #[test]
+    fn highlighter_is_drawn_before_pen_regardless_of_doc_order() {
+        // Bug repro: a black fineliner (tool 17) written FIRST, then a
+        // yellow highlighter (tool 18) swiped over it. In document order
+        // the highlighter comes last and — rendered naively — lands on top,
+        // blanking out the writing. The two-pass emitter must flip that:
+        // the highlighter polyline has to appear *before* the pen polyline
+        // in the SVG so it composites behind the ink.
+        let pen = line_item(17, 0, vec![(0.0, 0.0), (10.0, 0.0)]);
+        let highlighter = line_item(18, 3, vec![(0.0, 0.0), (10.0, 0.0)]);
+        let svg = to_svg(&[pen, highlighter], &SvgOptions::default());
+
+        let hl_at = svg.find("stroke-opacity").expect("highlighter polyline present");
+        let pen_at = svg
+            .find(r##"stroke="#000000""##)
+            .expect("pen polyline present");
+        assert!(
+            hl_at < pen_at,
+            "highlighter must be emitted before pen so it renders behind the text"
+        );
+        // And the highlighter is translucent so overlapping ink stays legible.
+        assert!(svg.contains(r#"stroke-opacity="0.4""#));
+    }
+
+    #[test]
+    fn shader_and_both_highlighter_variants_count_as_background() {
+        for tool in [5u32, 18, 23] {
+            let hl = line_item(tool, 3, vec![(0.0, 0.0), (5.0, 0.0)]);
+            let svg = to_svg(std::slice::from_ref(&hl), &SvgOptions::default());
+            assert!(
+                svg.contains("stroke-opacity"),
+                "tool {tool} should render as translucent highlighter"
+            );
+        }
+        // A normal fineliner must NOT be treated as a highlighter.
+        let pen = line_item(17, 0, vec![(0.0, 0.0), (5.0, 0.0)]);
+        let svg = to_svg(std::slice::from_ref(&pen), &SvgOptions::default());
+        assert!(!svg.contains("stroke-opacity"), "pen must stay opaque");
     }
 
     #[test]
