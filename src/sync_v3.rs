@@ -374,19 +374,24 @@ impl SyncClient {
         let meta: DocMetaBlob = serde_json::from_slice(&meta_bytes)
             .map_err(|e| Error::InvalidResponse(format!("decode metadata for {doc_id}: {e}")))?;
 
-        // Derive the file format from the doc's component files (already in
-        // hand — no extra fetch). A `.pdf`/`.epub` component means an
-        // imported book/document; otherwise it's a native notebook whose
-        // pages are `<doc>/<n>.rm` blobs. Folders have neither and read as
-        // "notebook", but callers key on doc_type for folders anyway.
-        let file_type = if doc_entries.iter().any(|e| e.id.ends_with(".pdf")) {
-            "pdf"
-        } else if doc_entries.iter().any(|e| e.id.ends_with(".epub")) {
-            "epub"
-        } else {
-            "notebook"
-        }
-        .to_string();
+        // The authoritative document format is the `.content` blob's
+        // `fileType` field ("notebook" | "pdf" | "epub"). The component-file
+        // heuristic below is WRONG for epubs — reMarkable stores every epub
+        // WITH a converted `.pdf` component, so "has a .pdf ⇒ pdf" mislabels
+        // them. Read `.content` (one small extra blob fetch per doc in the
+        // list path — acceptable) and fall back to the component heuristic
+        // only when `.content` is missing, unfetchable, or lacks fileType.
+        let file_type = match doc_entries.iter().find(|e| e.id.ends_with(".content")) {
+            Some(c) => match self.get_blob(&c.hash, &c.id).await {
+                Ok(bytes) => content_file_type(&bytes)
+                    .unwrap_or_else(|| file_type_from_components(&doc_entries)),
+                Err(e) => {
+                    tracing::warn!(doc = %doc_id, error = %e, "fetch_document_info: .content fetch failed; using component heuristic");
+                    file_type_from_components(&doc_entries)
+                }
+            },
+            None => file_type_from_components(&doc_entries),
+        };
 
         // The cloud stores soft-deletes with `deleted: true` but still keeps
         // them in the root index for a while. Surface them as a separate
@@ -688,10 +693,11 @@ pub struct DocumentInfo {
     pub doc_type: String,
     pub parent: Option<String>,
     pub deleted: bool,
-    /// The underlying document format, derived from the doc's component
-    /// files: `"pdf"` (has a `.pdf`), `"epub"` (has an `.epub`), or
-    /// `"notebook"` (native `.rm` handwriting/typed — the only format whose
-    /// content we can currently read). Empty for folders. Lets callers
+    /// The underlying document format, read from the `.content` blob's
+    /// authoritative `fileType`: `"pdf"`, `"epub"`, or `"notebook"` (native
+    /// `.rm` handwriting/typed — the only format whose content we can
+    /// currently read). Falls back to a component-file heuristic when
+    /// `.content` is missing/unparseable. Empty for folders. Lets callers
     /// index only readable formats instead of imported books/planners whose
     /// content lives in a source file we don't parse.
     pub file_type: String,
@@ -726,6 +732,37 @@ pub struct PageContent {
     /// the page is a placeholder: a single bad page never sinks the whole
     /// document fetch. Downstream OCR/markdown treats it as a blank page.
     pub parse_failed: bool,
+}
+
+/// Read the authoritative document format out of a `.content` blob's
+/// `fileType` field: `"notebook"`, `"pdf"`, or `"epub"`. Returns `None`
+/// for anything that isn't parseable JSON with a non-empty string
+/// `fileType` (native notebooks often store `fileType: ""`), so callers
+/// fall back to the component-file heuristic.
+fn content_file_type(bytes: &[u8]) -> Option<String> {
+    let v = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let ft = v.get("fileType")?.as_str()?.trim();
+    if ft.is_empty() {
+        return None;
+    }
+    Some(ft.to_string())
+}
+
+/// Fallback format classifier from the doc's component-file list (no extra
+/// fetch). A `.pdf` component reads as `"pdf"`, else `.epub` as `"epub"`,
+/// else a native `"notebook"`. NOTE: reMarkable stores epubs WITH a
+/// converted `.pdf` too, so this misreads epubs as `"pdf"` — it's only a
+/// fallback for when the `.content` blob's authoritative `fileType` is
+/// unavailable.
+fn file_type_from_components(doc_entries: &[IndexEntry]) -> String {
+    if doc_entries.iter().any(|e| e.id.ends_with(".pdf")) {
+        "pdf"
+    } else if doc_entries.iter().any(|e| e.id.ends_with(".epub")) {
+        "epub"
+    } else {
+        "notebook"
+    }
+    .to_string()
 }
 
 /// Pull the display-order page-uuid list out of a `.content` blob.
@@ -1174,6 +1211,53 @@ mod tests {
     fn content_page_order_tolerates_garbage() {
         assert!(content_page_order(b"not json").is_empty());
         assert!(content_page_order(br#"{"pages": 7}"#).is_empty());
+    }
+
+    #[test]
+    fn content_file_type_reads_filetype_field() {
+        assert_eq!(
+            content_file_type(br#"{"fileType":"epub"}"#).as_deref(),
+            Some("epub")
+        );
+        assert_eq!(
+            content_file_type(br#"{"fileType":"pdf"}"#).as_deref(),
+            Some("pdf")
+        );
+        assert_eq!(
+            content_file_type(br#"{"fileType":"notebook"}"#).as_deref(),
+            Some("notebook")
+        );
+    }
+
+    #[test]
+    fn content_file_type_none_on_empty_missing_or_garbage() {
+        // Native notebooks often carry an empty fileType — treat as absent
+        // so the caller falls back to the (correct-for-notebooks) heuristic.
+        assert!(content_file_type(br#"{"fileType":""}"#).is_none());
+        assert!(content_file_type(br#"{"other":"x"}"#).is_none());
+        assert!(content_file_type(b"not json at all").is_none());
+    }
+
+    #[test]
+    fn file_type_from_components_prefers_pdf_then_epub_then_notebook() {
+        const D: &str = "d5406b68-c71d-4677-bc8b-919800c88d00";
+        // An epub carries BOTH a .pdf and a .epub — heuristic misreads it
+        // as pdf, which is exactly why .content fileType is preferred.
+        let epub = vec![
+            entry(&format!("{D}.epub")),
+            entry(&format!("{D}.pdf")),
+            entry(&format!("{D}.content")),
+        ];
+        assert_eq!(file_type_from_components(&epub), "pdf");
+
+        let epub_only = vec![entry(&format!("{D}.epub"))];
+        assert_eq!(file_type_from_components(&epub_only), "epub");
+
+        let notebook = vec![
+            entry(&format!("{D}.content")),
+            entry(&format!("{D}/page.rm")),
+        ];
+        assert_eq!(file_type_from_components(&notebook), "notebook");
     }
 
     #[test]
