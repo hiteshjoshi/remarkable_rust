@@ -393,6 +393,13 @@ impl SyncClient {
             parent: meta.parent.filter(|p| !p.is_empty()),
             deleted: meta.deleted.unwrap_or(false),
             file_type,
+            // Device stores lastModified as a stringified epoch-ms; parse to
+            // i64, degrading absent/non-numeric values to None.
+            last_modified: meta.last_modified.as_deref().and_then(|s| s.parse::<i64>().ok()),
+            // The root index entry's hash for this doc — already in hand
+            // (we used it above to fetch the doc's `.docSchema`). This is the
+            // content-address hash that moves iff the doc's content changed.
+            hash: entry.hash.clone(),
         })
     }
 
@@ -691,6 +698,14 @@ pub struct DocumentInfo {
     /// index only readable formats instead of imported books/planners whose
     /// content lives in a source file we don't parse.
     pub file_type: String,
+    /// Epoch **milliseconds** from the `.metadata` `lastModified` field;
+    /// `None` if absent or unparseable. The tablet's own notion of when the
+    /// doc last changed — surfaced so callers can order/answer time queries.
+    pub last_modified: Option<i64>,
+    /// The doc's content-address hash from the root index entry. Changes iff
+    /// the doc's content changed, so it's THE signal for incremental sync:
+    /// callers persist it and only re-fetch a doc whose hash moved.
+    pub hash: String,
 }
 
 impl DocumentInfo {
@@ -855,6 +870,13 @@ struct DocMetaBlob {
     parent: Option<String>,
     #[serde(default)]
     deleted: Option<bool>,
+    /// Device-side `.metadata` last-modified stamp: epoch **milliseconds**
+    /// as a string (the device stores it stringified — see notebook.rs:674).
+    /// Kept as `Option<String>` here and parsed to `i64` downstream, so a
+    /// missing or non-numeric value degrades to `None` rather than failing
+    /// the whole metadata decode.
+    #[serde(rename = "lastModified", default)]
+    last_modified: Option<String>,
 }
 
 /// Summary returned by [`SyncClient::upload_bundle`].
@@ -1196,6 +1218,22 @@ mod tests {
     fn content_page_order_tolerates_garbage() {
         assert!(content_page_order(b"not json").is_empty());
         assert!(content_page_order(br#"{"pages": 7}"#).is_empty());
+    }
+
+    #[test]
+    fn doc_meta_blob_parses_last_modified_present_absent_and_garbage() {
+        // Mirrors the parse in fetch_document_info: stringified epoch-ms →
+        // Some(i64); absent or non-numeric → None (never fails the decode).
+        let parse = |json: &str| -> Option<i64> {
+            let m: DocMetaBlob = serde_json::from_str(json).unwrap();
+            m.last_modified.as_deref().and_then(|s| s.parse::<i64>().ok())
+        };
+        assert_eq!(
+            parse(r#"{"visibleName":"n","lastModified":"1720598400000"}"#),
+            Some(1_720_598_400_000)
+        );
+        assert_eq!(parse(r#"{"visibleName":"n"}"#), None);
+        assert_eq!(parse(r#"{"visibleName":"n","lastModified":"not-a-number"}"#), None);
     }
 
     #[test]
