@@ -242,7 +242,10 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph> {
     // [`super::scene::order_items_by_links`].
     let ordered: Vec<_> = super::scene::order_items_by_links(&rt.items)
         .into_iter()
-        .filter(|it| matches!(it.value, TextItemValue::Run(_)))
+        // deleted_length > 0 marks the whole item's span deleted. Newer
+        // firmware keeps the original string in the item (undo history),
+        // so the value must be ignored, not trusted to be empty.
+        .filter(|it| it.deleted_length == 0 && matches!(it.value, TextItemValue::Run(_)))
         .collect();
 
     // Concatenate every Run's text into one buffer while tracking

@@ -496,6 +496,27 @@ mod tests {
     }
 
     #[test]
+    fn tombstoned_typed_text_is_skipped() {
+        // Newer firmware keeps the deleted string inside the tombstoned
+        // TextItem (deleted_length > 0) — the renderer must drop the item,
+        // not trust its value to be empty.
+        use crate::v6::blocks::{TextItem, TextItemValue};
+        use crate::v6::markdown::markdown_to_root_text;
+        let mut rt = markdown_to_root_text("alive line");
+        let base = rt.items.last().expect("run item").item_id;
+        rt.items.push(TextItem {
+            item_id: CrdtId { part1: base.part1, part2: base.part2 + 1000 },
+            left_id: base,
+            right_id: CrdtId::ZERO,
+            deleted_length: 10,
+            value: TextItemValue::Run("ghost text".to_string()),
+        });
+        let svg = to_svg(&[Block::RootText(rt)], &SvgOptions::default());
+        assert!(svg.contains("alive line"));
+        assert!(!svg.contains("ghost"), "deleted typed text must not render");
+    }
+
+    #[test]
     fn tombstoned_strokes_are_skipped() {
         let alive = Block::SceneLineItem(crate::v6::blocks::SceneLineItemBlock {
             min_version: 2,

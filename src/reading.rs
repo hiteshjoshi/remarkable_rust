@@ -300,6 +300,14 @@ fn extract_paragraphs(rt: &RootTextBlock) -> Vec<(ParagraphStyle, String)> {
     let mut pending_key: Option<CrdtId> = None;
 
     for item in ordered {
+        // deleted_length > 0 = the item's whole span is deleted. Newer
+        // firmware retains the deleted string in the item for undo, so an
+        // un-skipped tombstone resurrects deleted text (seen live
+        // 2026-07-16: deleted typed text reappearing in extraction AND
+        // the rendered page image).
+        if item.deleted_length > 0 {
+            continue;
+        }
         let run = match &item.value {
             TextItemValue::Run(s) => s,
             TextItemValue::Format(code) => {
@@ -433,6 +441,25 @@ mod tests {
         let blocks = text_block(markdown_to_root_text(md));
         let got = page_to_markdown(&blocks).expect("typed text present");
         assert_eq!(got, md);
+    }
+
+    #[test]
+    fn deleted_text_items_never_resurrect() {
+        // Newer firmware keeps the deleted string in the tombstoned item
+        // (deleted_length > 0) instead of blanking it. The dead item must
+        // contribute nothing — with or without a residual value.
+        let mut rt = markdown_to_root_text("alive text");
+        let base = rt.items.last().expect("run item").item_id;
+        rt.items.push(TextItem {
+            item_id: CrdtId { part1: base.part1, part2: base.part2 + 1000 },
+            left_id: base,
+            right_id: CrdtId::ZERO,
+            deleted_length: 10,
+            value: TextItemValue::Run("ghost text".to_string()),
+        });
+        let got = page_to_markdown(&text_block(rt)).expect("typed text present");
+        assert_eq!(got, "alive text");
+        assert!(!got.contains("ghost"));
     }
 
     #[test]
