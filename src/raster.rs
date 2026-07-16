@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Result};
 
+
 // usvg re-exports its own `fontdb` so we route through it; otherwise we
 // end up with two versions of the crate at link time and the types diverge.
 type Fontdb = usvg::fontdb::Database;
@@ -89,9 +90,9 @@ fn set_first_available(db: &mut Fontdb, kind: FamilyKind, candidates: &[&str]) {
     );
 }
 
-/// Rasterize an SVG string to PNG bytes. Returns an error if the SVG fails
+/// Rasterize an SVG string to a pixmap. Returns an error if the SVG fails
 /// to parse or if pixmap allocation fails (e.g. zero-sized).
-pub fn svg_to_png(svg: &str) -> Result<Vec<u8>> {
+pub fn svg_to_pixmap(svg: &str) -> Result<tiny_skia::Pixmap> {
     let opt = usvg::Options {
         fontdb: fontdb(),
         ..usvg::Options::default()
@@ -109,7 +110,12 @@ pub fn svg_to_png(svg: &str) -> Result<Vec<u8>> {
         .ok_or_else(|| Error::Convert(format!("pixmap alloc {w}×{h}")))?;
     pixmap.fill(tiny_skia::Color::WHITE);
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
-    pixmap
+    Ok(pixmap)
+}
+
+/// Rasterize an SVG string to PNG bytes.
+pub fn svg_to_png(svg: &str) -> Result<Vec<u8>> {
+    svg_to_pixmap(svg)?
         .encode_png()
         .map_err(|e| Error::Convert(format!("png encode: {e}")))
 }

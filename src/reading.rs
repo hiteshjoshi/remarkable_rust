@@ -247,8 +247,15 @@ pub fn page_has_ink(blocks: &[Block]) -> bool {
 /// 150 dpi scan of the physical page), via the existing SVG layout
 /// pipeline + resvg rasterizer.
 pub fn render_page_png(blocks: &[Block]) -> Result<Vec<u8>> {
+    render_page_pixmap(blocks)?
+        .encode_png()
+        .map_err(|e| crate::error::Error::Convert(format!("png encode: {e}")))
+}
+
+/// Render a page (strokes + typed text) to the pixmap used by OCR helpers.
+pub fn render_page_pixmap(blocks: &[Block]) -> Result<tiny_skia::Pixmap> {
     let svg = crate::render::to_svg(blocks, &crate::render::SvgOptions::default());
-    crate::raster::svg_to_png(&svg)
+    crate::raster::svg_to_pixmap(&svg)
 }
 
 // ─── Paragraph extraction ────────────────────────────────────────────
