@@ -52,6 +52,20 @@ pub enum Block {
     },
 }
 
+/// Return the effective typed-text block for a page.
+///
+/// A v6 stream may contain more than one `RootTextBlock`. They are full
+/// replacements rather than CRDT entries to merge: rmscene's scene builder
+/// overwrites its current root text as it encounters each block. There is no
+/// useful block clock (`block_id` is normally `(0, 0)`), so file order is the
+/// update order and the last block wins.
+pub(crate) fn latest_root_text(blocks: &[Block]) -> Option<&RootTextBlock> {
+    blocks.iter().rev().find_map(|block| match block {
+        Block::RootText(root_text) => Some(root_text),
+        _ => None,
+    })
+}
+
 impl Block {
     pub fn block_type(&self) -> u8 {
         match self {

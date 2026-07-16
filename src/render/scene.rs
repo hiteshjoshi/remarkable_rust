@@ -20,7 +20,9 @@
 
 use std::collections::HashMap;
 
-use crate::v6::blocks::{Block, Group, ParagraphStyle, RootTextBlock, TextItem, TextItemValue};
+use crate::v6::blocks::{
+    latest_root_text, Block, Group, ParagraphStyle, RootTextBlock, TextItem, TextItemValue,
+};
 use crate::v6::stream::CrdtId;
 
 /// Safety cap so a malformed scene-tree (e.g. a cycle from corrupted
@@ -90,12 +92,7 @@ impl<'a> SceneGraph<'a> {
             }
         }
 
-        let root_text = blocks.iter().find_map(|b| match b {
-            Block::RootText(rt) => Some(rt),
-            _ => None,
-        });
-
-        if let Some(rt) = root_text {
+        if let Some(rt) = latest_root_text(blocks) {
             let (text_anchors, top, bottom) = anchor_positions_from_text(rt);
             anchor_pos.extend(text_anchors);
             anchor_pos.insert(ANCHOR_TOP_OF_PAGE, top);
@@ -333,23 +330,6 @@ fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize 
     ((n_chars + chars_per_line - 1) / chars_per_line).max(1)
 }
 
-/// Walk a `RootText.items` slice in text-display order by chasing the
-/// CRDT left/right links. Items are stored in the file in CRDT
-/// insertion order (clock order), which does NOT match display order
-/// once anyone has edited mid-document — every modern doc has inserts
-/// in the middle, so sort-by-clock produces scrambled text.
-///
-/// Algorithm:
-///   1. Index every item by its `item_id`.
-///   2. Build `right_of`: for each item, the id of whichever item has
-///      `left_id == this.item_id` (its right neighbour in text order).
-///   3. Find the head — the item whose `left_id` doesn't appear as
-///      anyone else's `item_id` (it's pointing past the start, into
-///      the start-of-stream sentinel).
-///   4. Walk from the head following `right_of` until we run out.
-///
-/// Items that aren't reachable from the head get appended at the end
-/// (defensive: if the link graph is broken we don't lose data).
 /// Sort items for **anchor positioning** — every item gets a Y
 /// position, in the order that best matches rM's display layout.
 /// Uses right-chain depth (hops via `right_id` to reach the end
@@ -367,9 +347,9 @@ fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize 
 ///   tombstoned chars would otherwise fall back to anchor_y=0 (top
 ///   of page) and render in the wrong place.
 ///
-/// - [`order_items_by_links`] is for **visible text** and skips
-///   orphans — including them produces phantom characters from edit
-///   history.
+/// - [`order_items_by_links`] is for **visible text** and follows the
+///   character-level CRDT topology. Its callers skip tombstones, while this
+///   anchor walk retains the established right-depth layout for all items.
 fn order_items_for_anchors(items: &[TextItem]) -> Vec<&TextItem> {
     use std::collections::{HashMap, HashSet};
     if items.is_empty() {
@@ -445,86 +425,280 @@ fn order_items_for_anchors(items: &[TextItem]) -> Vec<&TextItem> {
     out
 }
 
+/// Return text items in the display order determined by their character-level
+/// CRDT links. Links to purged spans act as sentinels; their surviving
+/// fragments remain in rmscene-compatible topological order.
 pub fn order_items_by_links(items: &[TextItem]) -> Vec<&TextItem> {
-    order_items_by_links_inner(items, /* include_orphans */ true)
+    order_items_by_links_inner(items)
 }
 
-/// Same as [`order_items_by_links`] but drops orphan items (those
-/// whose `left_id` chain doesn't link into the main sequence).
-/// Use this for visible-text rendering, where you don't want phantom
-/// characters from edit history showing up before the title. Don't
-/// use it for anchor-position computation — strokes can be anchored
-/// to the CrdtIds of orphan characters and you need stable Y values
-/// for those.
+/// Compatibility alias for [`order_items_by_links`].
+///
+/// A missing link is not enough to classify an item as edit-history noise:
+/// firmware purges old tombstone spans, leaving legitimate live fragments
+/// with dangling links. The resolver therefore keeps every surviving
+/// fragment, matching rmscene's sequence semantics.
 pub fn order_items_by_links_no_orphans(items: &[TextItem]) -> Vec<&TextItem> {
-    order_items_by_links_inner(items, /* include_orphans */ false)
+    order_items_by_links_inner(items)
 }
 
-fn order_items_by_links_inner(items: &[TextItem], include_orphans: bool) -> Vec<&TextItem> {
-    use std::collections::HashMap;
+#[derive(Clone, Copy)]
+struct ExpandedTextChar {
+    owner: usize,
+    left_id: CrdtId,
+    right_id: CrdtId,
+}
+
+fn text_item_span_len(item: &TextItem) -> usize {
+    if item.deleted_length > 0 {
+        item.deleted_length as usize
+    } else {
+        match &item.value {
+            TextItemValue::Run(text) => text.chars().count(),
+            TextItemValue::Format(_) => 1,
+        }
+    }
+}
+
+/// Expand text items to the character identities used by the CRDT links.
+/// A live run owns one id per Unicode character, a tombstone owns
+/// `deleted_length` ids even when its retained value is empty, and a format
+/// item owns one id. Later entries win if malformed spans overlap, matching
+/// the dictionary construction in rmscene's `CrdtSequence`.
+fn expand_text_items(items: &[TextItem]) -> std::collections::BTreeMap<CrdtId, ExpandedTextChar> {
+    use std::collections::BTreeMap;
+
+    let mut chars = BTreeMap::new();
+    for (owner, item) in items.iter().enumerate() {
+        let span_len = text_item_span_len(item);
+        for offset in 0..span_len {
+            let Some(part2) = item.item_id.part2.checked_add(offset as u64) else {
+                // A wrapped clock cannot be a valid character identity. Keep
+                // the valid prefix and let the dangling-link policy handle it.
+                break;
+            };
+            let id = CrdtId {
+                part1: item.item_id.part1,
+                part2,
+            };
+            let left_id = if offset == 0 {
+                item.left_id
+            } else {
+                CrdtId {
+                    part1: id.part1,
+                    part2: id.part2 - 1,
+                }
+            };
+            let right_id = if offset + 1 == span_len {
+                item.right_id
+            } else {
+                CrdtId {
+                    part1: id.part1,
+                    part2: id.part2 + 1,
+                }
+            };
+            chars.insert(
+                id,
+                ExpandedTextChar {
+                    owner,
+                    left_id,
+                    right_id,
+                },
+            );
+        }
+    }
+    chars
+}
+
+/// Resolve RootText sequence links at character granularity.
+///
+/// Text item links name character ids, not necessarily item heads. Following
+/// rmscene, each item is expanded into its implicit character-id span and
+/// both link directions become topological constraints: an item follows its
+/// known `left_id`, and precedes its known `right_id`. Ready character ids are
+/// emitted in sorted batches, which is rmscene's deterministic tie-break for
+/// concurrent or disconnected fragments.
+///
+/// Deliberate dangling-link policy: a non-zero link whose character span was
+/// purged is treated exactly like the corresponding start/end sentinel. It
+/// contributes no dependency, but its fragment is not discarded. This keeps
+/// legitimate live text after firmware tombstone compaction and orders all
+/// surviving fragments with the same topological rules as connected text.
+/// Cyclic malformed remnants are appended by character id rather than
+/// panicking or losing their anchor owners.
+fn order_items_by_links_inner(items: &[TextItem]) -> Vec<&TextItem> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
     if items.is_empty() {
         return Vec::new();
     }
 
-    // The "primary chain" we want is: starting from the end-sentinel,
-    // walk backwards by `left_id` until we reach the start-sentinel.
-    // That's the most reliable direction because rM consistently sets
-    // a unique `left_id` per item (each item knows its predecessor),
-    // while `right_id` often gets collapsed to point at a single
-    // "trailing newlines" tail item from many predecessors.
-    let by_id: HashMap<CrdtId, &TextItem> =
-        items.iter().map(|it| (it.item_id, it)).collect();
+    let chars = expand_text_items(items);
+    if chars.is_empty() {
+        return Vec::new();
+    }
 
-    // Find the tail: an item whose `right_id` is the end sentinel
-    // (0, 0). If multiple items qualify, pick the one with the highest
-    // clock — that's the most-recently inserted tail.
-    let mut tails: Vec<&TextItem> = items
-        .iter()
-        .filter(|it| it.right_id == CrdtId::ZERO)
+    let mut dependencies: BTreeMap<CrdtId, HashSet<CrdtId>> = chars
+        .keys()
+        .copied()
+        .map(|id| (id, HashSet::new()))
         .collect();
-    tails.sort_by_key(|it| (it.item_id.part1, it.item_id.part2));
-    let tail = tails.last().copied().unwrap_or(&items[0]);
-
-    // Walk backwards from the tail via `left_id`.
-    let mut reversed: Vec<&TextItem> = Vec::with_capacity(items.len());
-    let mut visited: std::collections::HashSet<CrdtId> = std::collections::HashSet::new();
-    let mut cursor = tail;
-    loop {
-        if !visited.insert(cursor.item_id) {
-            // Cycle defense.
-            break;
+    for (&id, ch) in &chars {
+        if ch.left_id != id && chars.contains_key(&ch.left_id) {
+            dependencies
+                .get_mut(&id)
+                .expect("expanded character has dependency row")
+                .insert(ch.left_id);
         }
-        reversed.push(cursor);
-        if cursor.left_id == CrdtId::ZERO {
-            break;
-        }
-        match by_id.get(&cursor.left_id) {
-            Some(prev) => cursor = *prev,
-            None => break, // chain broken — orphan area
+        if ch.right_id != id && chars.contains_key(&ch.right_id) {
+            dependencies
+                .get_mut(&ch.right_id)
+                .expect("expanded right character has dependency row")
+                .insert(id);
         }
     }
 
-    let mut out: Vec<&TextItem> = reversed.into_iter().rev().collect();
-
-    // Orphans — items not reachable from the tail by left-walking.
-    // Handwriting strokes can be anchored to these items' CrdtIds, so
-    // dropping them shifts those strokes to anchor_y=0 (top of page)
-    // which looks broken. Keep them in the sequence so their CrdtIds
-    // stay valid anchor targets. They get appended in clock order at
-    // the tail of the document where they're least disruptive
-    // (orphan = "edit history leftovers", typically tombstoned).
-    //
-    // NOTE: `include_orphans` is currently always true for both
-    // callers. Kept as a parameter because we may want to filter for
-    // pure-text consumers (e.g. extracting plain text for OCR labels)
-    // where the orphan chars would be noise.
-    if include_orphans {
-        let mut orphans: Vec<&TextItem> = items
-            .iter()
-            .filter(|it| !visited.contains(&it.item_id))
-            .collect();
-        orphans.sort_by_key(|it| (it.item_id.part1, it.item_id.part2));
-        out.extend(orphans);
+    let mut dependents: HashMap<CrdtId, Vec<CrdtId>> = HashMap::new();
+    let mut indegree: HashMap<CrdtId, usize> = HashMap::new();
+    let mut ready = BTreeSet::new();
+    for (&id, deps) in &dependencies {
+        indegree.insert(id, deps.len());
+        if deps.is_empty() {
+            ready.insert(id);
+        }
+        for &dependency in deps {
+            dependents.entry(dependency).or_default().push(id);
+        }
     }
+
+    let mut emitted_chars = HashSet::with_capacity(chars.len());
+    let mut emitted_owners = vec![false; items.len()];
+    let mut out = Vec::with_capacity(items.len());
+
+    while !ready.is_empty() {
+        // rmscene removes all current sources as one batch before discovering
+        // the next batch. Clearing here preserves that subtle tie-break.
+        let batch: Vec<CrdtId> = ready.iter().copied().collect();
+        ready.clear();
+        for id in &batch {
+            emitted_chars.insert(*id);
+            let owner = chars[id].owner;
+            if !emitted_owners[owner] {
+                emitted_owners[owner] = true;
+                out.push(&items[owner]);
+            }
+        }
+        for id in batch {
+            if let Some(next_ids) = dependents.get(&id) {
+                for next_id in next_ids {
+                    let degree = indegree
+                        .get_mut(next_id)
+                        .expect("expanded dependent has indegree");
+                    *degree -= 1;
+                    if *degree == 0 {
+                        ready.insert(*next_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // rmscene raises for cycles. Rendering user files should degrade instead
+    // of failing the whole page, so retain each remaining owner in stable id
+    // order. Dangling links never enter this path; they were ignored above.
+    for (id, ch) in &chars {
+        if !emitted_chars.contains(id) && !emitted_owners[ch.owner] {
+            emitted_owners[ch.owner] = true;
+            out.push(&items[ch.owner]);
+        }
+    }
+
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(part2: u64) -> CrdtId {
+        CrdtId { part1: 2, part2 }
+    }
+
+    fn item(
+        item_id: u64,
+        left_id: u64,
+        right_id: u64,
+        deleted_length: u32,
+        text: &str,
+    ) -> TextItem {
+        TextItem {
+            item_id: id(item_id),
+            left_id: if left_id == 0 {
+                CrdtId::ZERO
+            } else {
+                id(left_id)
+            },
+            right_id: if right_id == 0 {
+                CrdtId::ZERO
+            } else {
+                id(right_id)
+            },
+            deleted_length,
+            value: TextItemValue::Run(text.to_owned()),
+        }
+    }
+
+    #[test]
+    fn root_text_links_resolve_through_char_spans_and_purged_tombstones() {
+        // Exact live RootText table from REM-68. In particular, (2,127)
+        // points to (2,126), the second character id owned by the two-char
+        // tombstone headed at (2,125). The tombstone at (2,114) points left
+        // to purged id (2,113), which is present in no item span.
+        let items = vec![
+            item(49, 0, 50, 1, ""),
+            item(50, 49, 52, 0, "we"),
+            item(52, 51, 53, 1, ""),
+            item(53, 52, 114, 0, " need to have the investors meeting for "),
+            item(114, 113, 115, 1, ""),
+            item(115, 114, 125, 0, "fund raise"),
+            item(125, 124, 127, 2, ""),
+            item(127, 126, 0, 0, "r needs to be done asap. "),
+        ];
+
+        let expanded = expand_text_items(&items);
+        assert_eq!(expanded[&id(126)].owner, 6, "(2,126) belongs to tombstone (2,125)");
+
+        let ordered = order_items_by_links(&items);
+        let ordered_ids: Vec<u64> = ordered.iter().map(|item| item.item_id.part2).collect();
+        assert_eq!(ordered_ids, vec![49, 50, 52, 53, 114, 115, 125, 127]);
+        let tombstone = ordered_ids.iter().position(|id| *id == 125).unwrap();
+        let suffix = ordered_ids.iter().position(|id| *id == 127).unwrap();
+        assert_eq!(suffix, tombstone + 1, "link through tombstone char (2,126)");
+
+        let visible: String = ordered
+            .iter()
+            .filter(|item| item.deleted_length == 0)
+            .filter_map(|item| match &item.value {
+                TextItemValue::Run(text) => Some(text.as_str()),
+                TextItemValue::Format(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            "we need to have the investors meeting for fund raiser needs to be done asap. "
+        );
+    }
+
+    #[test]
+    fn dangling_fragments_follow_rmscene_sorted_batch_order() {
+        let items = vec![
+            item(20, 19, 0, 0, "later"),
+            item(10, 9, 0, 0, "earlier"),
+        ];
+        let ordered_ids: Vec<u64> = order_items_by_links(&items)
+            .iter()
+            .map(|item| item.item_id.part2)
+            .collect();
+        assert_eq!(ordered_ids, vec![10, 20]);
+    }
 }

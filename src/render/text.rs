@@ -240,11 +240,10 @@ fn build_paragraphs(rt: &RootTextBlock) -> Vec<Paragraph> {
     // links — sort-by-clock scrambles text that's been edited in the
     // middle of a paragraph. The shared walker lives in
     // [`super::scene::order_items_by_links`].
-    // NOTE (REM-68 follow-up): real files carry live-marked runs linked at
-    // CHAR granularity (left ids pointing inside other items' id spans,
-    // sometimes at fully purged spans). Until the walker resolves char-level
-    // links, dropping "orphans" here can hide legitimate text, so display
-    // keeps the with-orphans walk; only explicit tombstones are skipped.
+    // Real files link at character granularity: a left/right id can point
+    // inside a multi-character run or tombstone span. The shared walker
+    // expands those implicit ids before sorting; only explicit tombstones
+    // are skipped here.
     let ordered: Vec<_> = super::scene::order_items_by_links(&rt.items)
         .into_iter()
         // deleted_length > 0 marks the item's span deleted; newer firmware

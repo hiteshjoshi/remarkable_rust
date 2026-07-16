@@ -15,7 +15,7 @@ use std::fmt::Write;
 
 use super::bbox::Bbox;
 use super::scene::SceneGraph;
-use crate::v6::blocks::{Block, Line, SceneLineItemBlock};
+use crate::v6::blocks::{latest_root_text, Block, Line, SceneLineItemBlock};
 
 /// Tweakable knobs for SVG emission. The defaults give output that's
 /// roughly recognizable next to a screenshot of the tablet.
@@ -216,11 +216,8 @@ fn emit_svg(plan: &LayoutPlan<'_>) -> String {
     }
     // Typed-text layer comes first so strokes overpaint it (matches
     // how the device renders: ink sits on top of typed content).
-    for b in plan.blocks {
-        if let Block::RootText(rt) = b {
-            out.push_str(&super::text::render_typed_text(rt));
-            break; // only one RootText per page
-        }
+    if let Some(root_text) = latest_root_text(plan.blocks) {
+        out.push_str(&super::text::render_typed_text(root_text));
     }
 
     let _ = writeln!(
@@ -514,6 +511,18 @@ mod tests {
         let svg = to_svg(&[Block::RootText(rt)], &SvgOptions::default());
         assert!(svg.contains("alive line"));
         assert!(!svg.contains("ghost"), "deleted typed text must not render");
+    }
+
+    #[test]
+    fn last_root_text_block_wins() {
+        use crate::v6::markdown::markdown_to_root_text;
+        let blocks = vec![
+            Block::RootText(markdown_to_root_text("stale text")),
+            Block::RootText(markdown_to_root_text("current text")),
+        ];
+        let svg = to_svg(&blocks, &SvgOptions::default());
+        assert!(svg.contains("current text"));
+        assert!(!svg.contains("stale text"));
     }
 
     #[test]

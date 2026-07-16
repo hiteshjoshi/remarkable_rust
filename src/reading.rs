@@ -12,9 +12,11 @@
 //!   text) for a vision model to read.
 
 use crate::error::Result;
-use crate::render::scene::order_items_by_links_no_orphans;
+use crate::render::scene::order_items_by_links;
 use crate::sync_v3::PageContent;
-use crate::v6::blocks::{Block, ParagraphStyle, RootTextBlock, TextItemValue};
+use crate::v6::blocks::{
+    latest_root_text, Block, ParagraphStyle, RootTextBlock, TextItemValue,
+};
 use crate::v6::reader::TaggedReader;
 use crate::v6::stream::{CrdtId, TagType};
 
@@ -128,10 +130,7 @@ pub fn page_to_markdown(blocks: &[Block]) -> Option<String> {
 /// back to markdown, or `None` when there's no `RootText` block or its
 /// resolved text is blank.
 fn root_text_markdown(blocks: &[Block]) -> Option<String> {
-    let rt = blocks.iter().find_map(|b| match b {
-        Block::RootText(rt) => Some(rt),
-        _ => None,
-    })?;
+    let rt = latest_root_text(blocks)?;
 
     let mut paras = extract_paragraphs(rt);
     // The push path drops empty paragraphs on the way in; drop them on
@@ -280,9 +279,10 @@ fn extract_paragraphs(rt: &RootTextBlock) -> Vec<(ParagraphStyle, String)> {
     let styles: HashMap<CrdtId, ParagraphStyle> =
         rt.styles.iter().map(|(id, lww)| (*id, lww.value)).collect();
 
-    // Display order via the left/right CRDT links; orphans (edit-history
-    // leftovers) would show up as phantom text, so skip them.
-    let ordered = order_items_by_links_no_orphans(&rt.items);
+    // Display order via character-level left/right CRDT links. Dangling
+    // links can be legitimate after firmware purges old tombstone spans,
+    // so the resolver retains and topologically orders those fragments.
+    let ordered = order_items_by_links(&rt.items);
 
     let mut paras: Vec<(ParagraphStyle, String)> = Vec::new();
     let mut text = String::new();
@@ -466,6 +466,15 @@ mod tests {
     fn round_trips_single_paragraph() {
         let blocks = text_block(markdown_to_root_text("just a plain line"));
         assert_eq!(page_to_markdown(&blocks).as_deref(), Some("just a plain line"));
+    }
+
+    #[test]
+    fn last_root_text_block_wins() {
+        let blocks = vec![
+            Block::RootText(markdown_to_root_text("stale text")),
+            Block::RootText(markdown_to_root_text("current text")),
+        ];
+        assert_eq!(page_to_markdown(&blocks).as_deref(), Some("current text"));
     }
 
     #[test]
