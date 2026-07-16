@@ -22,6 +22,11 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::v6::page::{Device, PageOptions};
 
+/// Internal marker converted into an empty native typed-text paragraph. It
+/// reserves vertical room for an inline image without putting visible filler
+/// characters on the tablet.
+pub(crate) const INLINE_IMAGE_TEXT_SPACER: &str = "\u{1e}RR_INLINE_IMAGE_SPACER\u{1f}";
+
 /// One markdown page in a multi-page notebook.
 #[derive(Debug, Clone)]
 pub struct PageInput {
@@ -211,6 +216,10 @@ fn estimate_text_height(md: &str) -> f32 {
     let mut total: f32 = 0.0;
     for line in md.lines() {
         let t = line.trim();
+        if t == INLINE_IMAGE_TEXT_SPACER {
+            total += 52.0;
+            continue;
+        }
         if t.is_empty() {
             total += 20.0;
             continue;
@@ -284,6 +293,57 @@ pub struct PageImageInput {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+impl PageImageInput {
+    /// Size and place a PNG immediately after the supplied markdown prefix.
+    /// This is the same width, centering, and text-height convention used by
+    /// table images above, exposed so callers that resolve external image
+    /// bytes do not have to duplicate notebook layout rules.
+    pub fn from_png_after_markdown(png_bytes: Vec<u8>, preceding_markdown: &str) -> Option<Self> {
+        let (w_px, h_px) = png_dimensions(&png_bytes)?;
+        if w_px == 0
+            || h_px == 0
+            || w_px > 16_384
+            || h_px > 16_384
+            || u64::from(w_px) * u64::from(h_px) > 64 * 1024 * 1024
+        {
+            return None;
+        }
+
+        const MAX_W: f32 = 900.0;
+        let scale = (MAX_W / w_px as f32).min(1.0);
+        let w = w_px as f32 * scale;
+        let h = h_px as f32 * scale;
+        let y = (234.0 + estimate_text_height(preceding_markdown) + 80.0).max(280.0);
+        Some(Self {
+            png_bytes,
+            x: -w / 2.0,
+            y,
+            w,
+            h,
+        })
+    }
+
+    /// Native empty paragraphs needed to keep later typed text below this
+    /// image. Body paragraphs occupy roughly 52 device units.
+    pub fn markdown_reservation_lines(&self) -> usize {
+        let gap = (self.h * 0.15).max(40.0);
+        // `from_png_after_markdown` leaves 80 units before the image; reserve
+        // that lead-in as well as the image and its trailing gap.
+        ((80.0 + self.h + gap) / 52.0).ceil() as usize
+    }
+
+    /// Append invisible native paragraph markers that make typed text after
+    /// this image resume below it. `v6::markdown` consumes the markers; they
+    /// never become text items on the page.
+    pub fn append_markdown_reservation(&self, markdown: &mut String) {
+        for _ in 0..self.markdown_reservation_lines() {
+            markdown.push('\n');
+            markdown.push_str(INLINE_IMAGE_TEXT_SPACER);
+            markdown.push('\n');
+        }
+    }
 }
 
 /// Inputs for assembling a notebook bundle. The single required field is
@@ -923,6 +983,40 @@ mod tests {
         let page = PageInput::from_markdown_raw(md);
         assert!(page.images.is_empty());
         assert_eq!(page.markdown, md);
+    }
+
+    #[test]
+    fn external_png_uses_table_image_layout_convention() {
+        let png = crate::raster::svg_to_png(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600">
+                <rect width="1200" height="600" fill="black"/>
+            </svg>"#,
+        )
+        .unwrap();
+        let image = PageImageInput::from_png_after_markdown(png, "# Heading\n\nBody")
+            .expect("valid PNG dimensions");
+
+        assert_eq!(image.w, 900.0, "page images scale to the table max width");
+        assert_eq!(image.h, 450.0, "aspect ratio is preserved");
+        assert_eq!(image.x, -450.0, "image is centered on the page");
+        assert!(image.y >= 280.0);
+        assert!(image.markdown_reservation_lines() > 0);
+
+        let mut markdown = "Before".to_string();
+        image.append_markdown_reservation(&mut markdown);
+        markdown.push_str("\nAfter");
+        let root_text = crate::v6::markdown::markdown_to_root_text(&markdown);
+        let run = match &root_text.items[0].value {
+            crate::v6::blocks::TextItemValue::Run(text) => text,
+            other => panic!("expected typed-text run, got {other:?}"),
+        };
+        assert!(run.contains("Before"));
+        assert!(run.contains("After"));
+        assert!(!run.contains(INLINE_IMAGE_TEXT_SPACER));
+        assert!(
+            run.matches('\n').count() > 2,
+            "image reservation must create native empty paragraphs"
+        );
     }
 
     #[test]

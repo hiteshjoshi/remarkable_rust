@@ -34,6 +34,7 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use super::blocks::{ParagraphStyle, RootTextBlock, TextItem, TextItemValue};
 use super::page::Device;
 use super::stream::{CrdtId, LwwValue};
+use crate::notebook::INLINE_IMAGE_TEXT_SPACER;
 
 /// Page layout defaults for Paper Pro, matching rmscene's
 /// `simple_text_document`. Pass a [`Device`] to
@@ -153,6 +154,20 @@ struct Para {
 
 /// Walk pulldown-cmark events and emit one [`Para`] per logical block.
 fn parse_paragraphs(md: &str) -> Vec<Para> {
+    let mut paragraphs = Vec::new();
+    for (index, segment) in md.split(INLINE_IMAGE_TEXT_SPACER).enumerate() {
+        if index > 0 {
+            paragraphs.push(Para {
+                text: String::new(),
+                style: ParagraphStyle::Plain,
+            });
+        }
+        paragraphs.extend(parse_paragraph_segment(segment));
+    }
+    paragraphs
+}
+
+fn parse_paragraph_segment(md: &str) -> Vec<Para> {
     let mut paragraphs = Vec::new();
     let mut list_depth: u32 = 0;
     let mut current: Option<Para> = None;
