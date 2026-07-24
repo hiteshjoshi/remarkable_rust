@@ -669,6 +669,34 @@ impl SyncClient {
         }
         unreachable!()
     }
+
+    /// Find or create a folder through the same sync/v3 bundle upload path
+    /// as notebooks. The metadata scan comes first so repeated calls reuse
+    /// the live folder instead of creating reMarkable's allowed duplicates.
+    pub async fn create_folder(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<CreateFolderResult> {
+        let documents = self.list_documents().await?;
+        if let Some(uuid) = matching_folder_id(&documents, name, parent) {
+            return Ok(CreateFolderResult {
+                uuid: uuid.to_string(),
+                created: false,
+            });
+        }
+
+        let mut opts = crate::notebook::BundleOptions::folder(name);
+        if let Some(parent) = parent.filter(|parent| !parent.is_empty()) {
+            opts = opts.with_parent(parent);
+        }
+        let bundle = Bundle::build(&opts)?;
+        let uploaded = self.upload_bundle(&bundle).await?;
+        Ok(CreateFolderResult {
+            uuid: uploaded.doc_id,
+            created: true,
+        })
+    }
 }
 
 /// What the root-update PUT returned.
@@ -888,6 +916,13 @@ pub struct UploadResult {
     pub new_generation: i64,
 }
 
+/// Result of [`SyncClient::create_folder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFolderResult {
+    pub uuid: String,
+    pub created: bool,
+}
+
 /// One file the cloud needs: bytes plus the friendly filename the server
 /// stamps the blob with via `rm-filename` and the doc index references it
 /// by.
@@ -908,10 +943,12 @@ fn bundle_files(bundle: &Bundle) -> Vec<CloudFile> {
         cloud_name: format!("{doc}.content"),
         bytes: bundle.content_json.clone().into_bytes(),
     });
-    out.push(CloudFile {
-        cloud_name: format!("{doc}.pagedata"),
-        bytes: bundle.pagedata.clone().into_bytes(),
-    });
+    if !bundle.pagedata.is_empty() {
+        out.push(CloudFile {
+            cloud_name: format!("{doc}.pagedata"),
+            bytes: bundle.pagedata.clone().into_bytes(),
+        });
+    }
     for page in &bundle.pages {
         let pid = page.uuid.to_string();
         out.push(CloudFile {
@@ -933,6 +970,24 @@ fn bundle_files(bundle: &Bundle) -> Vec<CloudFile> {
         }
     }
     out
+}
+
+fn matching_folder_id<'a>(
+    documents: &'a [DocumentInfo],
+    name: &str,
+    parent: Option<&str>,
+) -> Option<&'a str> {
+    let requested_parent = parent.filter(|value| !value.is_empty());
+    let requested_name = name.to_lowercase();
+    documents
+        .iter()
+        .find(|document| {
+            document.is_folder()
+                && !document.deleted
+                && document.parent.as_deref() == requested_parent
+                && document.visible_name.to_lowercase() == requested_name
+        })
+        .map(|document| document.id.as_str())
 }
 
 /// Insert `entry` into `entries`, replacing any existing entry with the
@@ -1152,6 +1207,45 @@ mod tests {
         );
         assert_eq!(appended.len(), 3);
         assert_eq!(appended.last().unwrap().id, "3");
+    }
+
+    #[test]
+    fn folder_bundle_files_are_exactly_metadata_and_content() {
+        let bundle = Bundle::build(&crate::notebook::BundleOptions::folder("remarkdown")).unwrap();
+        let names: Vec<String> = bundle_files(&bundle)
+            .into_iter()
+            .map(|file| file.cloud_name)
+            .collect();
+        let doc = bundle.doc_uuid.to_string();
+
+        assert_eq!(
+            names,
+            vec![format!("{doc}.metadata"), format!("{doc}.content")]
+        );
+    }
+
+    #[test]
+    fn folder_idempotency_short_circuits_case_insensitive_root_match() {
+        let root_folder = DocumentInfo {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            visible_name: "RemarkDown".into(),
+            doc_type: "CollectionType".into(),
+            parent: None,
+            deleted: false,
+            file_type: String::new(),
+            last_modified: None,
+            hash: "root-folder-hash".into(),
+        };
+        let nested_folder = DocumentInfo {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            parent: Some("parent-folder".into()),
+            ..root_folder.clone()
+        };
+
+        assert_eq!(
+            matching_folder_id(&[nested_folder, root_folder], "remarkdown", None),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
     }
 
     #[test]

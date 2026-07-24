@@ -346,8 +346,9 @@ impl PageImageInput {
     }
 }
 
-/// Inputs for assembling a notebook bundle. The single required field is
-/// at least one [`PageInput`]; the rest have sensible defaults.
+/// Inputs for assembling a notebook or folder bundle. Notebook callers use
+/// [`BundleOptions::new`] with pages; metadata-only folders use
+/// [`BundleOptions::folder`].
 #[derive(Debug, Clone)]
 pub struct BundleOptions {
     pub visible_name: String,
@@ -366,6 +367,13 @@ pub struct BundleOptions {
     /// Target device model. Drives `paper_size`, `customZoom*`, and text
     /// frame geometry. Default: Paper Pro.
     pub device: Device,
+    kind: BundleKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BundleKind {
+    Document,
+    Folder,
 }
 
 impl BundleOptions {
@@ -378,7 +386,16 @@ impl BundleOptions {
             page_template: "Blank".into(),
             parent: String::new(),
             device: Device::default(),
+            kind: BundleKind::Document,
         }
+    }
+
+    /// Build a metadata-only folder bundle. A folder has no pages or page
+    /// geometry; sync/v3 uploads only its `.metadata` and empty `.content`.
+    pub fn folder(visible_name: impl Into<String>) -> Self {
+        let mut opts = Self::new(visible_name, Vec::new());
+        opts.kind = BundleKind::Folder;
+        opts
     }
 
     pub fn with_device(mut self, device: Device) -> Self {
@@ -430,6 +447,11 @@ pub struct BundleImage {
 impl Bundle {
     /// Build a bundle from markdown pages without writing anything to disk.
     pub fn build(opts: &BundleOptions) -> Result<Self> {
+        if opts.kind == BundleKind::Folder && !opts.pages.is_empty() {
+            return Err(crate::Error::Config(
+                "folder bundles cannot contain pages".into(),
+            ));
+        }
         let now_ms = Utc::now().timestamp_millis().to_string();
 
         let mut bundle_pages = Vec::with_capacity(opts.pages.len());
@@ -519,7 +541,11 @@ impl Bundle {
             .unwrap_or_default();
 
         let metadata = DocMetadata {
-            type_field: "DocumentType".into(),
+            type_field: match opts.kind {
+                BundleKind::Document => "DocumentType",
+                BundleKind::Folder => "CollectionType",
+            }
+            .into(),
             visible_name: opts.visible_name.clone(),
             parent: opts.parent.clone(),
             deleted: false,
@@ -542,60 +568,66 @@ impl Bundle {
             .map(|p| p.rm_bytes.len() + p.metadata_json.len())
             .sum();
 
-        let content = DocContent {
-            cover_page_number: -1,
-            // Page geometry comes from the chosen device model.
-            // Mismatched values here make pages render empty because
-            // xochitl can't map content into the viewport.
-            custom_zoom_center_x: 0,
-            custom_zoom_center_y: (opts.device.dimensions().1 as i32) / 2,
-            custom_zoom_orientation: "portrait".into(),
-            custom_zoom_page_height: opts.device.dimensions().1 as i32,
-            custom_zoom_page_width: opts.device.dimensions().0 as i32,
-            custom_zoom_scale: 1,
-            document_metadata: serde_json::Map::new(),
-            extra_metadata: serde_json::Map::new(),
-            file_type: "notebook".into(),
-            font_name: String::new(),
-            format_version: 2,
-            // keyboardMetadata is the device's "this notebook has typed
-            // text content" flag. Without it the notebook is treated as
-            // pure-handwriting and the device never loads the RootTextBlock.
-            keyboard_metadata: KeyboardMetadata {
-                count: 1,
-                timestamp: chrono::Utc::now().timestamp_millis(),
-            },
-            line_height: -1,
-            orientation: "portrait".into(),
-            page_count: opts.pages.len() as i32,
-            page_tags: vec![],
-            size_in_bytes: size_in_bytes.to_string(),
-            tags: vec![],
-            text_alignment: "justify".into(),
-            text_scale: 1,
-            zoom_mode: "bestFit".into(),
-            c_pages: CPages {
-                last_opened: TimestampedString {
-                    timestamp: "0:0".into(),
-                    value: String::new(),
+        let content_json = match opts.kind {
+            BundleKind::Folder => "{}".into(),
+            BundleKind::Document => serde_json::to_string_pretty(&DocContent {
+                cover_page_number: -1,
+                // Page geometry comes from the chosen device model.
+                // Mismatched values here make pages render empty because
+                // xochitl can't map content into the viewport.
+                custom_zoom_center_x: 0,
+                custom_zoom_center_y: (opts.device.dimensions().1 as i32) / 2,
+                custom_zoom_orientation: "portrait".into(),
+                custom_zoom_page_height: opts.device.dimensions().1 as i32,
+                custom_zoom_page_width: opts.device.dimensions().0 as i32,
+                custom_zoom_scale: 1,
+                document_metadata: serde_json::Map::new(),
+                extra_metadata: serde_json::Map::new(),
+                file_type: "notebook".into(),
+                font_name: String::new(),
+                format_version: 2,
+                // keyboardMetadata is the device's "this notebook has typed
+                // text content" flag. Without it the notebook is treated as
+                // pure-handwriting and the device never loads the RootTextBlock.
+                keyboard_metadata: KeyboardMetadata {
+                    count: 1,
+                    timestamp: chrono::Utc::now().timestamp_millis(),
                 },
-                original: TimestampedInt {
-                    timestamp: "0:0".into(),
-                    value: -1,
+                line_height: -1,
+                orientation: "portrait".into(),
+                page_count: opts.pages.len() as i32,
+                page_tags: vec![],
+                size_in_bytes: size_in_bytes.to_string(),
+                tags: vec![],
+                text_alignment: "justify".into(),
+                text_scale: 1,
+                zoom_mode: "bestFit".into(),
+                c_pages: CPages {
+                    last_opened: TimestampedString {
+                        timestamp: "0:0".into(),
+                        value: String::new(),
+                    },
+                    original: TimestampedInt {
+                        timestamp: "0:0".into(),
+                        value: -1,
+                    },
+                    pages: content_pages,
+                    uuids: vec![CPageUuid {
+                        first: opts.author_uuid.to_string(),
+                        second: 1,
+                    }],
                 },
-                pages: content_pages,
-                uuids: vec![CPageUuid {
-                    first: opts.author_uuid.to_string(),
-                    second: 1,
-                }],
-            },
+            })?,
         };
 
         Ok(Bundle {
             doc_uuid: opts.doc_uuid,
             metadata_json: serde_json::to_string_pretty(&metadata)?,
-            content_json: serde_json::to_string_pretty(&content)?,
-            pagedata: pagedata_lines.join("\n") + "\n",
+            content_json,
+            pagedata: match opts.kind {
+                BundleKind::Document => pagedata_lines.join("\n") + "\n",
+                BundleKind::Folder => String::new(),
+            },
             pages: bundle_pages,
         })
     }
@@ -894,6 +926,21 @@ mod tests {
         // Root placement is an *empty string* parent (not absent): that's
         // what the device writes for its own top-level documents.
         assert_eq!(meta["parent"], "");
+    }
+
+    #[test]
+    fn folder_bundle_has_collection_metadata_and_no_document_content() {
+        let parent = "581e3dc3-267f-47a1-9d4e-cad298d85483";
+        let opts = BundleOptions::folder("remarkdown").with_parent(parent);
+        let bundle = Bundle::build(&opts).unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&bundle.metadata_json).unwrap();
+
+        assert_eq!(metadata["type"], "CollectionType");
+        assert_eq!(metadata["visibleName"], "remarkdown");
+        assert_eq!(metadata["parent"], parent);
+        assert_eq!(bundle.content_json, "{}");
+        assert!(bundle.pagedata.is_empty());
+        assert!(bundle.pages.is_empty());
     }
 
     #[test]
