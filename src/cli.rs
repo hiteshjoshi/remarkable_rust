@@ -685,15 +685,20 @@ async fn handle_ls(folders_only: bool) -> Result<()> {
 }
 
 async fn handle_mkdir(name: String, parent: Option<String>) -> Result<()> {
-    let (_cfg, client) = cloud_client().await?;
-    let item = client
+    // sync/v3 path — same tree write as push; works in all regions,
+    // unlike the doc-v2/tectonic frontend that 401s some tokens.
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    let outcome = client
         .create_folder(&name, parent.as_deref())
         .await
         .map_err(map_rr_err)?;
-    println!("{} Folder '{}' created.", "✓".green(), name);
-    if !item.id.is_empty() {
-        println!("  ID: {}", item.id);
+    if outcome.created {
+        println!("{} Folder '{}' created.", "✓".green(), name);
+    } else {
+        println!("{} Folder '{}' already exists.", "✓".green(), name);
     }
+    println!("  ID: {}", outcome.uuid);
     Ok(())
 }
 
