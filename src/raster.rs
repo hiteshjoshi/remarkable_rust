@@ -106,6 +106,24 @@ pub fn svg_to_pixmap(svg: &str) -> Result<tiny_skia::Pixmap> {
     if w == 0 || h == 0 {
         return Err(Error::Convert("svg has zero dimension".into()));
     }
+    // Refuse a pathological raster BEFORE allocating it. A pixmap costs
+    // w*h*4 bytes and is then filled and rendered into; a page whose
+    // geometry blows the bounding box out (extreme stroke coordinates, a
+    // corrupt block) can ask for hundreds of MB and take the whole
+    // container down mid-request — the caller sees "Container suddenly
+    // disconnected", which is a crash, not a timeout, so it earns no
+    // fetch strike and retries forever. Pixmap::new only returns None
+    // when the allocation itself fails, which is far past the point the
+    // container has already died. A reMarkable page is ~1404x1872 (2.6M
+    // px); Paper Pro ~3.5M. 32M px (128 MB) is ~9x the largest real page
+    // — comfortably clear of anything legitimate.
+    const MAX_RASTER_PIXELS: u64 = 32_000_000;
+    let pixels = w as u64 * h as u64;
+    if pixels > MAX_RASTER_PIXELS {
+        return Err(Error::Convert(format!(
+            "raster too large: {w}x{h} = {pixels} px exceeds {MAX_RASTER_PIXELS}"
+        )));
+    }
     let mut pixmap = tiny_skia::Pixmap::new(w, h)
         .ok_or_else(|| Error::Convert(format!("pixmap alloc {w}×{h}")))?;
     pixmap.fill(tiny_skia::Color::WHITE);
@@ -176,5 +194,26 @@ mod tests {
              font fallback chain failed (no serif-family font resolvable). \
              Check raster::fontdb() and your system's installed fonts."
         );
+    }
+
+    #[test]
+    fn an_extended_canvas_page_is_rejected_before_allocating() {
+        // Real case: a user's daily log on reMarkable's extended canvas came
+        // back 1822x69862 = 127M px, a 509 MB pixmap. Allocating and
+        // rendering that killed the container mid-request, which reads as
+        // "Container suddenly disconnected" — a crash, not a timeout, so it
+        // earned no fetch strike and retried forever.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1822" height="69862" viewBox="0 0 1822 69862"></svg>"#;
+        let err = svg_to_pixmap(svg).expect_err("a 127M px raster must be refused");
+        let msg = format!("{err}");
+        assert!(msg.contains("raster too large"), "got: {msg}");
+    }
+
+    #[test]
+    fn an_ordinary_page_still_rasterizes() {
+        // A standard reMarkable page (~2.6M px) must be unaffected.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="0 0 1404 1872"></svg>"#;
+        let pixmap = svg_to_pixmap(svg).expect("a normal page must still render");
+        assert_eq!((pixmap.width(), pixmap.height()), (1404, 1872));
     }
 }
