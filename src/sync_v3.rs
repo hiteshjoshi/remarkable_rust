@@ -211,6 +211,16 @@ impl SyncClient {
         const FETCH_CONCURRENCY: usize = 16;
 
         let root = self.load_root().await?;
+        // The root index is one fetch and already tells us the library size —
+        // the walk that follows costs two sequential round-trips per entry at
+        // FETCH_CONCURRENCY in flight. Logging the count and the elapsed time
+        // is what turns "list timed out" into "this library is N documents and
+        // needed M ms", which is the difference between guessing at the 90s
+        // bound and sizing it. Three users are currently stuck behind it with
+        // no way to tell whether their data or our budget is the problem.
+        let entry_count = root.entries.len();
+        let started = std::time::Instant::now();
+        tracing::info!(entries = entry_count, "list: walking library");
         let results = stream::iter(root.entries)
             .map(|entry| async move {
                 let id = entry.id.clone();
@@ -227,6 +237,12 @@ impl SyncClient {
             .await;
 
         let mut out: Vec<DocumentInfo> = results.into_iter().flatten().collect();
+        tracing::info!(
+            entries = entry_count,
+            resolved = out.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "list: walk complete"
+        );
         // Folders first, then documents, alphabetised within each group.
         // This matches what `rr ls` users have grown used to and keeps
         // output deterministic for golden tests.
