@@ -25,10 +25,21 @@ pub use stream::{CrdtId, LwwValue, TagType};
 pub use writer::TaggedWriter;
 
 /// File header. Exactly 43 bytes. The trailing spaces are required.
+pub mod legacy;
+
 pub const HEADER_V6: &[u8; 43] = b"reMarkable .lines file, version=6          ";
 
 /// Parse a complete `.rm` v6 file into a vector of [`Block`].
 pub fn parse(bytes: &[u8]) -> crate::Result<Vec<Block>> {
+    // Dispatch on the header's version byte. Pre-v6 pages (2022-era
+    // firmware) decode through the legacy reader into the same Block
+    // shapes, so everything downstream is version-agnostic. Before this,
+    // an old page failed with "wrong header" and surfaced to the user as
+    // an EMPTY page — see REM-126.
+    match legacy::detect_version(bytes)? {
+        legacy::LinesVersion::V6 => {}
+        v => return legacy::parse_legacy(bytes, v),
+    }
     let mut reader = TaggedReader::new(bytes);
     reader.read_header()?;
     let mut blocks = Vec::new();
