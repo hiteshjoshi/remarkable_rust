@@ -31,6 +31,7 @@
 //! cross-checked against the Go ports in rorycl/rm2pdf and akeil/rmtool.
 
 use super::blocks::{Block, Line, Point, SceneLineItemBlock};
+use crate::render::svg::RM2_WIDTH;
 use super::stream::{CrdtId, Stream};
 use crate::error::{Error, Result};
 
@@ -43,6 +44,11 @@ pub enum LinesVersion {
 }
 
 const HEADER_LEN: usize = 43;
+
+/// v3/v5 pages are 1404 units wide (the rM1/rM2 panel these firmwares
+/// shipped on); v6 centres x on the page. Half the width converts one
+/// origin to the other.
+const X_ORIGIN_SHIFT: f32 = RM2_WIDTH / 2.0;
 const HEADER_PREFIX: &[u8] = b"reMarkable .lines file, version=";
 
 /// Identify the format from the file header without consuming a reader.
@@ -103,8 +109,17 @@ pub fn parse_legacy(bytes: &[u8], version: LinesVersion) -> Result<Vec<Block>> {
 
             let mut points = Vec::with_capacity(point_count.min(4096));
             for _ in 0..point_count {
+                // Coordinate origin differs between the formats. v6 is
+                // x-CENTERED — x ∈ [-W/2, +W/2] with y from 0 downward
+                // (see render::svg::compute_viewport). v3/v5 store
+                // absolute top-left coords, x ∈ [0, W]. Passing them
+                // through untranslated shifts every stroke half a page
+                // right, and the viewport then expands to cover the empty
+                // left half — a rendered page ~1.5x too wide with all the
+                // ink crammed on the right. Shift x into centred space; y
+                // already matches.
                 points.push(Point {
-                    x: r.read_f32()?,
+                    x: r.read_f32()? - X_ORIGIN_SHIFT,
                     y: r.read_f32()?,
                     speed: r.read_f32()?,
                     direction: r.read_f32()?,
@@ -218,7 +233,8 @@ mod tests {
             .collect();
         assert_eq!(strokes.len(), 1);
         assert_eq!(strokes[0].points.len(), 3);
-        assert_eq!(strokes[0].points[0].x, 10.0);
+        // x is translated into v6 centred space (see X_ORIGIN_SHIFT); y is not.
+        assert_eq!(strokes[0].points[0].x, 10.0 - X_ORIGIN_SHIFT);
         assert_eq!(strokes[0].points[2].y, 22.0);
     }
 
@@ -237,7 +253,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(s.points.len(), 2);
-        assert_eq!(s.points[1].x, 3.0);
+        assert_eq!(s.points[1].x, 3.0 - X_ORIGIN_SHIFT);
     }
 
     #[test]
@@ -265,6 +281,105 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1], "strokes must be distinguishable");
+    }
+
+    #[test]
+    #[ignore = "writes a PNG for eyeballing; run with --ignored"]
+    fn dump_legacy_render_png() {
+        // Draw something recognisable through the v5 path: the word "OK"
+        // plus an underline, so the rendered output is obviously ink and
+        // not noise. Same pipeline fetch_document uses.
+        let mut strokes: Vec<Vec<(f32, f32)>> = Vec::new();
+        // O
+        let mut o = Vec::new();
+        for i in 0..60 {
+            let t = i as f32 / 59.0 * std::f32::consts::TAU;
+            o.push((300.0 + 90.0 * t.cos(), 400.0 + 130.0 * t.sin()));
+        }
+        strokes.push(o);
+        // K stem
+        strokes.push((0..40).map(|i| (520.0, 270.0 + i as f32 * 6.5)).collect());
+        // K upper arm
+        strokes.push((0..25).map(|i| (520.0 + i as f32 * 4.0, 400.0 - i as f32 * 5.2)).collect());
+        // K lower arm
+        strokes.push((0..25).map(|i| (520.0 + i as f32 * 4.0, 400.0 + i as f32 * 5.2)).collect());
+        // underline
+        strokes.push((0..90).map(|i| (200.0 + i as f32 * 5.0, 600.0)).collect());
+
+        let mut b = Vec::new();
+        b.extend_from_slice(HEADER_PREFIX);
+        b.push(b'5');
+        b.extend_from_slice(&[b' '; HEADER_LEN - 33]);
+        b.extend_from_slice(&1u32.to_le_bytes()); // one layer
+        b.extend_from_slice(&(strokes.len() as u32).to_le_bytes());
+        for pts in &strokes {
+            b.extend_from_slice(&2u32.to_le_bytes()); // pen
+            b.extend_from_slice(&0u32.to_le_bytes()); // colour: black
+            b.extend_from_slice(&0u32.to_le_bytes()); // unknown
+            b.extend_from_slice(&3.0f32.to_le_bytes()); // brush size
+            b.extend_from_slice(&1.0f32.to_le_bytes()); // v5 extra
+            b.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+            for (x, y) in pts {
+                for v in [*x, *y, 0.0, 0.0, 6.0, 1.0] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+
+        let blocks = crate::v6::parse(&b).expect("v5 page must parse");
+        assert!(page_has_ink(&blocks), "must be ink");
+        let pixmap = crate::render_page_pixmap(&blocks).expect("must render");
+        let png = pixmap.encode_png().expect("must encode");
+        let out = std::env::var("RR_RENDER_OUT")
+            .unwrap_or_else(|_| "/tmp/legacy_page.png".to_string());
+        std::fs::write(&out, &png).expect("write png");
+        eprintln!(
+            "wrote {out} ({}x{}, {} bytes, {} strokes)",
+            pixmap.width(),
+            pixmap.height(),
+            png.len(),
+            strokes.len()
+        );
+    }
+
+    #[test]
+    fn coordinates_are_translated_into_v6_centred_space() {
+        // v3/v5 store absolute top-left coords; v6 (and therefore our
+        // renderer) centres x on the page. Without the shift, a stroke at
+        // the left margin (x=0) lands at the page centre and the viewport
+        // grows to swallow an empty left half — the page renders ~1.5x too
+        // wide with all the ink on the right.
+        let bytes = fixture(b'5', &[(0.0, 100.0), (1404.0, 200.0)]);
+        let blocks = crate::v6::parse(&bytes).unwrap();
+        let line = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::SceneLineItem(s) => s.line.as_ref(),
+                _ => None,
+            })
+            .unwrap();
+        // x=0 (left edge) -> -702, x=1404 (right edge) -> +702
+        assert_eq!(line.points[0].x, -702.0, "left edge must map to -W/2");
+        assert_eq!(line.points[1].x, 702.0, "right edge must map to +W/2");
+        // y is unchanged: both formats run downward from 0.
+        assert_eq!(line.points[0].y, 100.0);
+    }
+
+    #[test]
+    fn a_full_width_legacy_page_renders_at_page_width_not_wider() {
+        // Regression for the "two pages side by side" render: ink spanning
+        // the full width must produce a page-width raster, not one padded
+        // out by half a page of blank space.
+        let pts: Vec<(f32, f32)> = (0..50)
+            .map(|i| (20.0 + i as f32 * 27.0, 400.0 + (i % 4) as f32 * 10.0))
+            .collect();
+        let blocks = crate::v6::parse(&fixture(b'5', &pts)).unwrap();
+        let pixmap = crate::render_page_pixmap(&blocks).unwrap();
+        assert!(
+            pixmap.width() <= 1700,
+            "page rendered {}px wide — coordinates are not centred",
+            pixmap.width()
+        );
     }
 
     #[test]
