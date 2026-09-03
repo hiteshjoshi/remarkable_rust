@@ -45,9 +45,10 @@ impl Policy {
     }
 }
 
-/// Retry-After ceiling: a server asking us to wait longer than this means the
-/// whole walk should fail fast and let the caller's tick-level backoff handle it.
-pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(5);
+/// Retry-After ceiling. Above this cap, stop retrying the entry immediately:
+/// never sleep longer than the cap or retry before the server's Retry-After,
+/// and let the caller's tick-level backoff handle it.
+pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
 
 /// Run `op` with retries. Only retries when `is_retryable` returns true *and*
 /// attempts remain. The final error is returned unchanged.
@@ -89,12 +90,15 @@ where
 }
 
 /// Delay before the next attempt, honouring a server-supplied Retry-After.
-pub fn delay_for(policy: Policy, attempt: u32, err: &Error) -> Duration {
+pub fn delay_for(policy: Policy, attempt: u32, err: &Error) -> Option<Duration> {
     match err {
-        Error::RateLimited { retry_after_secs } => {
-            Duration::from_secs(*retry_after_secs).min(RETRY_AFTER_CAP)
+        Error::RateLimited { retry_after_secs }
+            if *retry_after_secs > RETRY_AFTER_CAP.as_secs() =>
+        {
+            None
         }
-        _ => backoff_for(policy, attempt),
+        Error::RateLimited { retry_after_secs } => Some(Duration::from_secs(*retry_after_secs)),
+        _ => Some(backoff_for(policy, attempt)),
     }
 }
 
@@ -110,13 +114,20 @@ where
         match op().await {
             Ok(value) => return Ok(value),
             Err(err) if attempt < policy.max_attempts && err.is_retryable() => {
-                let delay = delay_for(policy, attempt, &err);
-                tracing::debug!(
-                    attempt,
-                    delay_ms = delay.as_millis() as u64,
-                    "retrying after error"
-                );
-                tokio::time::sleep(delay).await;
+                match delay_for(policy, attempt, &err) {
+                    Some(delay) => {
+                        tracing::debug!(
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            "retrying after error"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => {
+                        tracing::debug!(attempt, "giving up: Retry-After exceeds cap");
+                        return Err(err);
+                    }
+                }
             }
             Err(err) => return Err(err),
         }
@@ -189,10 +200,30 @@ mod tests {
                 Policy::list_entry(),
                 1,
                 &Error::RateLimited {
+                    retry_after_secs: 1,
+                },
+            ),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            delay_for(
+                Policy::list_entry(),
+                1,
+                &Error::RateLimited {
+                    retry_after_secs: 2,
+                },
+            ),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            delay_for(
+                Policy::list_entry(),
+                1,
+                &Error::RateLimited {
                     retry_after_secs: 3,
                 },
             ),
-            Duration::from_secs(3)
+            None
         );
         assert_eq!(
             delay_for(
@@ -202,17 +233,51 @@ mod tests {
                     retry_after_secs: 30,
                 },
             ),
-            RETRY_AFTER_CAP
+            None
         );
-        assert!(
-            delay_for(
-                Policy::list_entry(),
-                1,
-                &Error::Api {
-                    status: 500,
-                    body: "server error".into(),
-                },
-            ) <= Duration::from_secs(2)
+        let delay = delay_for(
+            Policy::list_entry(),
+            1,
+            &Error::Api {
+                status: 500,
+                body: "server error".into(),
+            },
         );
+        assert!(matches!(
+            delay,
+            Some(delay) if delay <= Duration::from_secs(2)
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_rate_aware_gives_up_when_retry_after_exceeds_cap() {
+        let counter = AtomicU32::new(0);
+        let result: Result<i32, Error> = retry_rate_aware(Policy::list_entry(), || async {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(Error::RateLimited {
+                retry_after_secs: 10,
+            })
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_rate_aware_retries_within_cap() {
+        let counter = AtomicU32::new(0);
+        let result: Result<i32, Error> = retry_rate_aware(Policy::list_entry(), || async {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(Error::RateLimited {
+                    retry_after_secs: 0,
+                })
+            } else {
+                Ok(1)
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 }
