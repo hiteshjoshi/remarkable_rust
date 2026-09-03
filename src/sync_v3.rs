@@ -34,16 +34,22 @@
 //!
 //! We always honour the schema the server is currently using.
 
+use std::future::Future;
+
 use base64::Engine;
 use futures::stream::{self, StreamExt};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::notebook::Bundle;
+use crate::retry::{retry_rate_aware, Policy};
 
 const SYNC_HOST: &str = "https://internal.cloud.remarkable.com";
+const FETCH_CONCURRENCY: usize = 16;
 
 fn root_url() -> String {
     format!("{SYNC_HOST}/sync/v3/root")
@@ -208,8 +214,6 @@ impl SyncClient {
     /// bounded concurrency so a 200-document library still completes in a
     /// few seconds without hammering the server.
     pub async fn list_documents(&self) -> Result<Vec<DocumentInfo>> {
-        const FETCH_CONCURRENCY: usize = 16;
-
         let root = self.load_root().await?;
         // The root index is one fetch and already tells us the library size —
         // the walk that follows costs two sequential round-trips per entry at
@@ -221,25 +225,35 @@ impl SyncClient {
         let entry_count = root.entries.len();
         let started = std::time::Instant::now();
         tracing::info!(entries = entry_count, "list: walking library");
-        let results = stream::iter(root.entries)
-            .map(|entry| async move {
-                let id = entry.id.clone();
-                match self.fetch_document_info(&entry).await {
-                    Ok(info) => Some(info),
-                    Err(e) => {
-                        tracing::warn!(doc = %id, error = %e, "skip doc: metadata fetch failed");
-                        None
-                    }
+        // ponytail: per-doc metadata caching keyed by entry hash (O(changed) instead of O(N)) is deliberately out of scope here.
+        let mut out = match walk_entries(root.entries, Policy::list_entry(), |entry| async move {
+            self.fetch_document_info(&entry).await
+        })
+        .await
+        {
+            Ok(out) => out,
+            Err(error) => {
+                if let Error::ListIncomplete {
+                    entries,
+                    resolved,
+                    failed,
+                } = &error
+                {
+                    tracing::warn!(
+                        entries,
+                        resolved,
+                        failed = failed.len(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "list: walk incomplete"
+                    );
                 }
-            })
-            .buffer_unordered(FETCH_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-
-        let mut out: Vec<DocumentInfo> = results.into_iter().flatten().collect();
+                return Err(error);
+            }
+        };
         tracing::info!(
             entries = entry_count,
             resolved = out.len(),
+            failed = 0,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "list: walk complete"
         );
@@ -447,12 +461,14 @@ impl SyncClient {
             .map_err(Error::Network)?;
         let status = resp.status();
         tracing::debug!(status = %status, "sync_v3 blob fetch response");
+        let retry_after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
         let body = resp.bytes().await.map_err(Error::Network)?;
         if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&body).into_owned(),
-            });
+            return Err(blob_error(status.as_u16(), retry_after, body.to_vec()));
         }
         Ok(body.to_vec())
     }
@@ -755,6 +771,70 @@ pub struct DocumentInfo {
 impl DocumentInfo {
     pub fn is_folder(&self) -> bool {
         self.doc_type == "CollectionType"
+    }
+}
+
+/// Fan `fetch` over `entries` at FETCH_CONCURRENCY with per-entry retry
+/// (`policy`). All-or-nothing: if any entry still fails after its retries the
+/// whole walk fails with `Error::ListIncomplete` — a partial list is never
+/// returned, because downstream treats the list as the complete truth and
+/// soft-deletes whatever is missing.
+async fn walk_entries<F, Fut>(
+    entries: Vec<IndexEntry>,
+    policy: Policy,
+    fetch: F,
+) -> Result<Vec<DocumentInfo>>
+where
+    F: Fn(IndexEntry) -> Fut,
+    Fut: Future<Output = Result<DocumentInfo>>,
+{
+    let entries_len = entries.len();
+    let fetch = &fetch;
+    let results = stream::iter(entries)
+        .map(|entry| {
+            let id = entry.id.clone();
+            async move {
+                let result = retry_rate_aware(policy, || fetch(entry.clone())).await;
+                (id, result)
+            }
+        })
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut resolved = Vec::with_capacity(entries_len);
+    let mut failed = Vec::new();
+    for (id, result) in results {
+        match result {
+            Ok(info) => resolved.push(info),
+            Err(error) => failed.push((id, error)),
+        }
+    }
+    if failed.is_empty() {
+        return Ok(resolved);
+    }
+
+    failed.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, error) in &failed {
+        tracing::warn!(doc = %id, error = %error, "list: entry failed after retries");
+    }
+    Err(Error::ListIncomplete {
+        entries: entries_len,
+        resolved: resolved.len(),
+        failed,
+    })
+}
+
+fn blob_error(status: u16, retry_after: Option<u64>, body: Vec<u8>) -> Error {
+    if status == 429 {
+        Error::RateLimited {
+            retry_after_secs: retry_after.unwrap_or(1),
+        }
+    } else {
+        Error::Api {
+            status,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }
     }
 }
 
@@ -1131,6 +1211,183 @@ fn crc32c_base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn walk_test_entries() -> Vec<IndexEntry> {
+        ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| IndexEntry {
+                hash: format!("hash-{id}"),
+                id: id.to_string(),
+                subfiles: 0,
+                size: 1,
+            })
+            .collect()
+    }
+
+    fn walk_test_document(entry: &IndexEntry) -> DocumentInfo {
+        DocumentInfo {
+            id: entry.id.clone(),
+            visible_name: entry.id.clone(),
+            doc_type: "DocumentType".into(),
+            parent: None,
+            deleted: false,
+            file_type: "notebook".into(),
+            last_modified: None,
+            hash: entry.hash.clone(),
+        }
+    }
+
+    fn walk_test_policy() -> Policy {
+        Policy {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+        }
+    }
+
+    fn attempt_count(attempts: &Mutex<HashMap<String, u32>>, id: &str) -> u32 {
+        attempts
+            .lock()
+            .unwrap()
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn walk_entries_retries_429_then_succeeds() {
+        let attempts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let fetch_attempts = Arc::clone(&attempts);
+        let result = walk_entries(walk_test_entries(), walk_test_policy(), move |entry| {
+            let attempts = Arc::clone(&fetch_attempts);
+            async move {
+                let attempt = {
+                    let mut counts = attempts.lock().unwrap();
+                    let count = counts.entry(entry.id.clone()).or_default();
+                    *count += 1;
+                    *count
+                };
+                if entry.id == "b" && attempt < 3 {
+                    Err(Error::RateLimited {
+                        retry_after_secs: 0,
+                    })
+                } else {
+                    Ok(walk_test_document(&entry))
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap().len(), 4);
+        assert_eq!(attempt_count(&attempts, "b"), 3);
+        for id in ["a", "c", "d"] {
+            assert_eq!(attempt_count(&attempts, id), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn walk_entries_fails_when_one_entry_never_resolves() {
+        let attempts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let fetch_attempts = Arc::clone(&attempts);
+        let result = walk_entries(walk_test_entries(), walk_test_policy(), move |entry| {
+            let attempts = Arc::clone(&fetch_attempts);
+            async move {
+                {
+                    let mut counts = attempts.lock().unwrap();
+                    *counts.entry(entry.id.clone()).or_default() += 1;
+                }
+                if entry.id == "b" {
+                    Err(Error::Api {
+                        status: 429,
+                        body: "slow down".into(),
+                    })
+                } else {
+                    Ok(walk_test_document(&entry))
+                }
+            }
+        })
+        .await;
+
+        let error = result.unwrap_err();
+        match &error {
+            Error::ListIncomplete {
+                entries,
+                resolved,
+                failed,
+            } => {
+                assert_eq!(*entries, 4);
+                assert_eq!(*resolved, 3);
+                assert_eq!(failed.len(), 1);
+                assert_eq!(failed[0].0, "b");
+            }
+            other => panic!("expected ListIncomplete, got {other:?}"),
+        }
+        assert_eq!(attempt_count(&attempts, "b"), 3);
+        assert!(error
+            .to_string()
+            .starts_with("list incomplete: 3/4 entries"));
+        assert!(error.to_string().contains("429"));
+    }
+
+    #[tokio::test]
+    async fn walk_entries_does_not_retry_non_retryable() {
+        let attempts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let fetch_attempts = Arc::clone(&attempts);
+        let result = walk_entries(walk_test_entries(), walk_test_policy(), move |entry| {
+            let attempts = Arc::clone(&fetch_attempts);
+            async move {
+                {
+                    let mut counts = attempts.lock().unwrap();
+                    *counts.entry(entry.id.clone()).or_default() += 1;
+                }
+                if entry.id == "b" {
+                    Err(Error::InvalidResponse("no .metadata".into()))
+                } else {
+                    Ok(walk_test_document(&entry))
+                }
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(Error::ListIncomplete { .. })));
+        assert_eq!(attempt_count(&attempts, "b"), 1);
+    }
+
+    #[test]
+    fn list_incomplete_is_retryable() {
+        let error = Error::ListIncomplete {
+            entries: 1,
+            resolved: 0,
+            failed: vec![("a".into(), Error::InvalidResponse("missing".into()))],
+        };
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn blob_error_maps_rate_limits() {
+        assert!(matches!(
+            blob_error(429, Some(7), Vec::new()),
+            Error::RateLimited {
+                retry_after_secs: 7
+            }
+        ));
+        assert!(matches!(
+            blob_error(429, None, Vec::new()),
+            Error::RateLimited {
+                retry_after_secs: 1
+            }
+        ));
+        assert!(matches!(
+            blob_error(500, None, b"server error".to_vec()),
+            Error::Api {
+                status: 500,
+                body
+            } if body == "server error"
+        ));
+    }
 
     #[test]
     fn schema_round_trip() {

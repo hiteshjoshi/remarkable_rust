@@ -50,6 +50,18 @@ pub enum Error {
     #[error("rate limited; retry after {retry_after_secs}s")]
     RateLimited { retry_after_secs: u64 },
 
+    #[error(
+        "list incomplete: {resolved}/{entries} entries resolved ({} failed{})",
+        failed.len(),
+        first_failure_suffix(failed)
+    )]
+    ListIncomplete {
+        entries: usize,
+        resolved: usize,
+        /// (root-index entry id, the last error seen for it after retries)
+        failed: Vec<(String, Error)>,
+    },
+
     #[error("operation cancelled")]
     Cancelled,
 
@@ -68,7 +80,14 @@ impl Error {
             Error::Network(e) => e.is_timeout() || e.is_connect() || e.is_request(),
             Error::Api { status, .. } => matches!(*status, 408 | 429 | 500 | 502 | 503 | 504),
             Error::RateLimited { .. } => true,
+            Error::ListIncomplete { .. } => true,
             _ => false,
         }
     }
+}
+
+fn first_failure_suffix(failed: &[(String, Error)]) -> String {
+    failed
+        .first()
+        .map_or_else(String::new, |(id, error)| format!("; first: {id}: {error}"))
 }
