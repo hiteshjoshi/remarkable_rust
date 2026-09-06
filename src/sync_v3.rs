@@ -300,12 +300,23 @@ impl SyncClient {
     /// → page blobs, each parsed through [`crate::v6::parse`]. Pages come
     /// back in the device's display order (from the `.content` blob's
     /// `cPages.pages` list), falling back to doc-index order when the
-    /// `.content` blob is missing or unparseable.
+    /// `.content` blob is missing or unparseable. A PDF-backed document
+    /// propagates a `.content` fetch error because that blob owns its slot map.
     ///
     /// Returns `Error::Api { status: 404, .. }` when `uuid` isn't in the
     /// root index, so callers can distinguish "unknown doc" from transport
     /// failures.
     pub async fn fetch_document(&self, uuid: &str) -> Result<DocBundle> {
+        let (bundle, _) = self.fetch_document_with_pdf(uuid).await?;
+        Ok(bundle)
+    }
+
+    /// Full content fetch plus the tablet's complete PDF page map when this
+    /// document has a PDF backing (but is not an epub).
+    pub async fn fetch_document_with_pdf(
+        &self,
+        uuid: &str,
+    ) -> Result<(DocBundle, Option<PdfBacking>)> {
         let root = self.load_root().await?;
         let entry = root
             .entries
@@ -329,18 +340,38 @@ impl SyncClient {
         let meta: DocMetaBlob = serde_json::from_slice(&meta_bytes)
             .map_err(|e| Error::InvalidResponse(format!("decode metadata for {uuid}: {e}")))?;
 
+        let pdf_entry = if doc_entries.iter().any(|e| e.id.ends_with(".epub")) {
+            None
+        } else {
+            doc_entries.iter().find(|e| e.id.ends_with(".pdf"))
+        };
+
         // Display order lives in `.content`, not the doc index (which is
-        // sorted by filename). Best-effort: an old or odd `.content` blob
-        // shouldn't make the whole fetch fail, so fall back to index order.
-        let page_order = match doc_entries.iter().find(|e| e.id.ends_with(".content")) {
-            Some(c) => match self.get_blob(&c.hash, &c.id).await {
-                Ok(bytes) => content_page_order(&bytes),
-                Err(e) => {
-                    tracing::warn!(doc = %uuid, error = %e, "fetch_document: .content fetch failed; using index order");
-                    Vec::new()
-                }
-            },
-            None => Vec::new(),
+        // sorted by filename). A missing or odd blob falls back to index
+        // order, but a fetch failure for a real PDF must propagate because
+        // an empty slot map would silently discard its printed base.
+        let content_bytes = match doc_entries.iter().find(|e| e.id.ends_with(".content")) {
+            Some(c) => content_fetch_result(
+                uuid,
+                pdf_entry.is_some(),
+                self.get_blob(&c.hash, &c.id).await,
+            )?,
+            None => None,
+        };
+        let pdf_slots = pdf_entry
+            .and(content_bytes.as_deref())
+            .map(content_pdf_slots)
+            .unwrap_or_default();
+        let page_order = if pdf_slots.is_empty() {
+            content_bytes
+                .as_deref()
+                .map(content_page_order)
+                .unwrap_or_default()
+        } else {
+            pdf_slots
+                .iter()
+                .map(|(page_uuid, _)| page_uuid.clone())
+                .collect()
         };
 
         // Pick which blobs are actual drawable pages to parse, in display
@@ -376,11 +407,15 @@ impl SyncClient {
             });
         }
 
-        Ok(DocBundle {
-            uuid: uuid.to_string(),
-            visible_name: meta.visible_name.unwrap_or_default(),
-            pages,
-        })
+        let pdf = pdf_entry.map(|pdf| pdf_backing_from_entries(pdf, pdf_slots, &doc_entries));
+        Ok((
+            DocBundle {
+                uuid: uuid.to_string(),
+                visible_name: meta.visible_name.unwrap_or_default(),
+                pages,
+            },
+            pdf,
+        ))
     }
 
     /// For one root entry: GET its `.docSchema` index, find the entry whose
@@ -731,6 +766,21 @@ impl SyncClient {
     }
 }
 
+fn content_fetch_result(
+    uuid: &str,
+    pdf_backed: bool,
+    result: Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    match result {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if pdf_backed => Err(error),
+        Err(error) => {
+            tracing::warn!(doc = %uuid, error = %error, "fetch_document: .content fetch failed; using index order");
+            Ok(None)
+        }
+    }
+}
+
 /// What the root-update PUT returned.
 #[derive(Debug)]
 pub enum UpdateRootOutcome {
@@ -848,6 +898,20 @@ pub struct DocBundle {
     pub pages: Vec<PageContent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfBacking {
+    pub hash: String,
+    pub entry_id: String,
+    pub slots: Vec<PdfPageSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfPageSlot {
+    pub page_uuid: String,
+    pub pdf_page_index: Option<u32>,
+    pub rm_hash: Option<String>,
+}
+
 /// One parsed page of a [`DocBundle`].
 #[derive(Debug, Clone)]
 pub struct PageContent {
@@ -912,6 +976,75 @@ fn content_page_order(bytes: &[u8]) -> Vec<String> {
             .collect();
     }
     Vec::new()
+}
+
+/// Pull the tablet's complete display-order PDF page map from `.content`.
+/// Deleted modern entries are omitted; inserted pages carry no PDF index.
+fn content_pdf_slots(bytes: &[u8]) -> Vec<(String, Option<u32>)> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    if let Some(pages) = v.pointer("/cPages/pages").and_then(|p| p.as_array()) {
+        return pages
+            .iter()
+            .filter(|page| {
+                page.pointer("/deleted/value")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    < 1
+            })
+            .filter_map(|page| {
+                let page_uuid = page.get("id")?.as_str()?.to_owned();
+                let pdf_page_index = page
+                    .pointer("/redir/value")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
+                Some((page_uuid, pdf_page_index))
+            })
+            .collect();
+    }
+    let Some(pages) = v.get("pages").and_then(|p| p.as_array()) else {
+        return Vec::new();
+    };
+    let redirections = v.get("redirectionPageMap").and_then(|map| map.as_array());
+    pages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, page)| {
+            let page_uuid = page.as_str()?.to_owned();
+            let pdf_page_index = redirections
+                .and_then(|map| map.get(index))
+                .and_then(serde_json::Value::as_i64)
+                .filter(|value| *value >= 0)
+                .and_then(|value| u32::try_from(value).ok());
+            Some((page_uuid, pdf_page_index))
+        })
+        .collect()
+}
+
+fn pdf_backing_from_entries(
+    pdf_entry: &IndexEntry,
+    slots: Vec<(String, Option<u32>)>,
+    doc_entries: &[IndexEntry],
+) -> PdfBacking {
+    let rm_hashes: std::collections::HashMap<&str, &str> = doc_entries
+        .iter()
+        .filter_map(|entry| Some((page_uuid_of(&entry.id)?, entry.hash.as_str())))
+        .collect();
+    PdfBacking {
+        hash: pdf_entry.hash.clone(),
+        entry_id: pdf_entry.id.clone(),
+        slots: slots
+            .into_iter()
+            .map(|(page_uuid, pdf_page_index)| PdfPageSlot {
+                rm_hash: rm_hashes
+                    .get(page_uuid.as_str())
+                    .map(|hash| (*hash).to_owned()),
+                page_uuid,
+                pdf_page_index,
+            })
+            .collect(),
+    }
 }
 
 /// Choose the drawable-page blobs to parse, in display order.
@@ -1588,6 +1721,83 @@ mod tests {
     }
 
     #[test]
+    fn content_pdf_slots_reads_modern_redirection_inserted_and_deleted_pages() {
+        let body = br#"{"cPages":{"pages":[
+          {"id":"p-one","redir":{"value":0}},
+          {"id":"p-inserted"},
+          {"id":"p-deleted","redir":{"value":1},"deleted":{"value":1}},
+          {"id":"p-three","redir":{"value":2}}
+        ]}}"#;
+        assert_eq!(
+            content_pdf_slots(body),
+            vec![
+                ("p-one".to_string(), Some(0)),
+                ("p-inserted".to_string(), None),
+                ("p-three".to_string(), Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn content_pdf_slots_reads_legacy_redirection_map() {
+        let body = br#"{"pages":["p-one","p-inserted","p-three"],"redirectionPageMap":[0,-1,2]}"#;
+        assert_eq!(
+            content_pdf_slots(body),
+            vec![
+                ("p-one".to_string(), Some(0)),
+                ("p-inserted".to_string(), None),
+                ("p-three".to_string(), Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn content_pdf_slots_tolerates_garbage() {
+        assert!(content_pdf_slots(b"not json").is_empty());
+        assert!(content_pdf_slots(br#"{"pages":7}"#).is_empty());
+    }
+
+    #[test]
+    fn pdf_backing_pairs_slots_with_existing_rm_hashes() {
+        let pdf = entry(&format!("{DOC}.pdf"));
+        let doc_entries = vec![
+            pdf.clone(),
+            entry(&format!("{DOC}/{P1}.rm")),
+            entry(&format!("{DOC}/{P2}.rm")),
+        ];
+        let backing = pdf_backing_from_entries(
+            &pdf,
+            vec![
+                (P1.to_string(), Some(0)),
+                ("33333333-3333-4333-8333-333333333333".to_string(), Some(1)),
+                (P2.to_string(), None),
+            ],
+            &doc_entries,
+        );
+        assert_eq!(backing.hash, format!("hash-of-{DOC}.pdf"));
+        assert_eq!(
+            backing.slots,
+            vec![
+                PdfPageSlot {
+                    page_uuid: P1.to_string(),
+                    pdf_page_index: Some(0),
+                    rm_hash: Some(format!("hash-of-{DOC}/{P1}.rm")),
+                },
+                PdfPageSlot {
+                    page_uuid: "33333333-3333-4333-8333-333333333333".to_string(),
+                    pdf_page_index: Some(1),
+                    rm_hash: None,
+                },
+                PdfPageSlot {
+                    page_uuid: P2.to_string(),
+                    pdf_page_index: None,
+                    rm_hash: Some(format!("hash-of-{DOC}/{P2}.rm")),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn doc_meta_blob_parses_last_modified_present_absent_and_garbage() {
         // Mirrors the parse in fetch_document_info: stringified epoch-ms →
         // Some(i64); absent or non-numeric → None (never fails the decode).
@@ -1631,6 +1841,23 @@ mod tests {
             entry(&format!("{D}/page.rm")),
         ];
         assert_eq!(file_type_from_components(&notebook), "notebook");
+    }
+
+    #[test]
+    fn pdf_content_fetch_errors_propagate_but_notebook_errors_fall_back() {
+        let pdf_error = content_fetch_result(
+            DOC,
+            true,
+            Err(Error::InvalidResponse("content unavailable".into())),
+        );
+        assert!(pdf_error.is_err());
+
+        let notebook = content_fetch_result(
+            DOC,
+            false,
+            Err(Error::InvalidResponse("content unavailable".into())),
+        );
+        assert!(matches!(notebook, Ok(None)));
     }
 
     #[test]
