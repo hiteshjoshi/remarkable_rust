@@ -357,7 +357,7 @@ fn pen_width(line: &Line, opts: &SvgOptions) -> f32 {
         // SHADER (broad translucent overlay)
         23 => 8.0,
         _ => opts.default_stroke_width,
-    } as f32;
+    };
     // `thickness_scale` is a per-stroke modifier (1.0 = nominal).
     base * line.thickness_scale.max(0.1) as f32
 }

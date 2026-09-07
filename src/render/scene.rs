@@ -309,6 +309,8 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
 /// widths are eyeballed from rM web's renderer; perfect kerning would
 /// need the actual font metrics, but the integer line count is what
 /// we care about and the rounding margin absorbs minor inaccuracy.
+// `div_ceil` would change the overflow behavior for extreme `usize` inputs.
+#[allow(clippy::manual_div_ceil)]
 fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize {
     if n_chars == 0 {
         return 1;

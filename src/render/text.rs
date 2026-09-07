@@ -16,12 +16,12 @@
 //! - ✓ Soft-wrapping inside `RootTextBlock.width`
 //! - ✓ Paragraph-level line breaks via `\n`
 //! - ✗ Inline format codes (bold/italic *within* a paragraph) — skipped
-//!     for v1; the format-item placement rules are non-trivial and
-//!     unformatted paragraphs are still readable
+//!   for v1; the format-item placement rules are non-trivial and
+//!   unformatted paragraphs are still readable
 //! - ✗ Sub-pixel glyph shaping — character widths are estimated from
-//!     a per-style constant. Long lines may wrap a word earlier or
-//!     later than rM web's renderer would; layout still reads as the
-//!     same paragraph.
+//!   a per-style constant. Long lines may wrap a word earlier or
+//!   later than rM web's renderer would; layout still reads as the
+//!   same paragraph.
 
 use std::fmt::Write;
 
