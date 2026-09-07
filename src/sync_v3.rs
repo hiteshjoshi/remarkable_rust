@@ -50,6 +50,9 @@ use crate::retry::{retry_rate_aware, Policy};
 
 const SYNC_HOST: &str = "https://internal.cloud.remarkable.com";
 const FETCH_CONCURRENCY: usize = 16;
+const MAX_BLOB_ERROR_BYTES: usize = 64 * 1024;
+
+pub type BlobStream = futures::stream::BoxStream<'static, Result<bytes::Bytes>>;
 
 fn root_url() -> String {
     format!("{SYNC_HOST}/sync/v3/root")
@@ -506,6 +509,47 @@ impl SyncClient {
             return Err(blob_error(status.as_u16(), retry_after, body.to_vec()));
         }
         Ok(body.to_vec())
+    }
+
+    /// Fetch a blob by its content hash without buffering it in memory.
+    pub async fn get_blob_stream(&self, hash: &str, rm_filename: &str) -> Result<BlobStream> {
+        let url = files_url(hash);
+        tracing::debug!(method = "GET", url = %url, rm_filename = rm_filename, "sync_v3 blob stream fetch");
+        let mut headers = self.auth_headers()?;
+        headers.insert(
+            HeaderName::from_static("rm-filename"),
+            HeaderValue::from_str(rm_filename)
+                .map_err(|e| Error::Config(format!("bad rm-filename: {e}")))?,
+        );
+        let mut resp = self
+            .http
+            .get(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(Error::Network)?;
+        let status = resp.status();
+        tracing::debug!(status = %status, "sync_v3 blob stream fetch response");
+        let retry_after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        if !status.is_success() {
+            let mut body = Vec::with_capacity(MAX_BLOB_ERROR_BYTES);
+            while body.len() < MAX_BLOB_ERROR_BYTES {
+                let Some(chunk) = resp.chunk().await.map_err(Error::Network)? else {
+                    break;
+                };
+                let remaining = MAX_BLOB_ERROR_BYTES.saturating_sub(body.len());
+                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            return Err(blob_error(status.as_u16(), retry_after, body));
+        }
+        Ok(resp
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(Error::Network))
+            .boxed())
     }
 
     /// `PUT /sync/v3/files/<hash>` — upload a single content-addressed
@@ -1347,6 +1391,13 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn blob_stream_is_send() {
+        fn assert_send<T: Send>() {}
+
+        assert_send::<BlobStream>();
+    }
 
     fn walk_test_entries() -> Vec<IndexEntry> {
         ["a", "b", "c", "d"]
