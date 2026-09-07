@@ -34,7 +34,7 @@
 //!
 //! We always honour the schema the server is currently using.
 
-use std::future::Future;
+use std::{future::Future, sync::RwLock};
 
 use base64::Engine;
 use futures::stream::{self, StreamExt};
@@ -48,19 +48,21 @@ use crate::error::{Error, Result};
 use crate::notebook::Bundle;
 use crate::retry::{retry_rate_aware, Policy};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageEntry {
+    pub ordinal: u32,
+    pub page_uuid: String,
+    pub blob_hash: String,
+    pub size: u64,
+    pub page_no: u32,
+    pub rm_filename: String,
+}
+
 const SYNC_HOST: &str = "https://internal.cloud.remarkable.com";
 const FETCH_CONCURRENCY: usize = 16;
 const MAX_BLOB_ERROR_BYTES: usize = 64 * 1024;
 
 pub type BlobStream = futures::stream::BoxStream<'static, Result<bytes::Bytes>>;
-
-fn root_url() -> String {
-    format!("{SYNC_HOST}/sync/v3/root")
-}
-
-fn files_url(hash: &str) -> String {
-    format!("{SYNC_HOST}/sync/v3/files/{hash}")
-}
 
 /// Index schema identifiers used by the cloud.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,11 +121,19 @@ struct RootPointer {
 /// Async client for the sync v3 endpoints.
 pub struct SyncClient {
     http: reqwest::Client,
-    token: String,
+    token: RwLock<String>,
+    base_url: String,
 }
 
 impl SyncClient {
     pub fn new(token: impl Into<String>) -> Result<Self> {
+        Self::with_base_url(token, SYNC_HOST)
+    }
+
+    pub fn with_base_url(
+        token: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -136,15 +146,35 @@ impl SyncClient {
             .map_err(Error::Network)?;
         Ok(Self {
             http,
-            token: token.into(),
+            token: RwLock::new(token.into()),
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
         })
+    }
+
+    pub fn replace_token(&self, token: String) {
+        *self
+            .token
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = token;
+    }
+
+    fn root_url(&self) -> String {
+        format!("{}/sync/v3/root", self.base_url)
+    }
+
+    fn files_url(&self, hash: &str) -> String {
+        format!("{}/sync/v3/files/{hash}", self.base_url)
     }
 
     fn auth_headers(&self) -> Result<HeaderMap> {
         let mut h = HeaderMap::new();
+        let token = self
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         h.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", self.token))
+            HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|e| Error::Config(format!("bad bearer header: {e}")))?,
         );
         Ok(h)
@@ -153,7 +183,7 @@ impl SyncClient {
     /// `GET /sync/v3/root` — just the pointer `{ hash, generation }`,
     /// without downloading the root index blob it references.
     async fn fetch_root_pointer(&self) -> Result<RootPointer> {
-        let url = root_url();
+        let url = self.root_url();
         tracing::debug!(method = "GET", url = %url, "sync_v3 root pointer fetch");
         let resp = self
             .http
@@ -312,6 +342,67 @@ impl SyncClient {
     pub async fn fetch_document(&self, uuid: &str) -> Result<DocBundle> {
         let (bundle, _) = self.fetch_document_with_pdf(uuid).await?;
         Ok(bundle)
+    }
+
+    /// Fetch the document plan and its small metadata blobs without fetching
+    /// any page bodies. This is the header-first entry point for protocol 2.
+    pub async fn fetch_document_manifest(&self, doc_id: &str) -> Result<Manifest> {
+        let root = self.load_root().await?;
+        let root_entry = root
+            .entries
+            .iter()
+            .find(|entry| entry.id == doc_id)
+            .ok_or_else(|| Error::Api {
+                status: 404,
+                body: format!("doc {doc_id} not in root index"),
+            })?;
+        let snapshot_hash = root_entry.hash.clone();
+        let doc_index = self
+            .get_blob(&snapshot_hash, &format!("{doc_id}.docSchema"))
+            .await?;
+        let (_schema, doc_entries) = parse_index(&doc_index)?;
+
+        let metadata_entry = doc_entries
+            .iter()
+            .find(|entry| entry.id.ends_with(".metadata"))
+            .ok_or_else(|| Error::InvalidResponse(format!("doc {doc_id} has no .metadata entry")))?;
+        let metadata = self
+            .get_blob(&metadata_entry.hash, &metadata_entry.id)
+            .await?;
+        let meta: DocMetaBlob = serde_json::from_slice(&metadata)
+            .map_err(|error| Error::InvalidResponse(format!("decode metadata for {doc_id}: {error}")))?;
+
+        let pdf_entry = if doc_entries.iter().any(|entry| entry.id.ends_with(".epub")) {
+            None
+        } else {
+            doc_entries.iter().find(|entry| entry.id.ends_with(".pdf"))
+        };
+        let content = match doc_entries.iter().find(|entry| entry.id.ends_with(".content")) {
+            Some(entry) => content_fetch_result(
+                doc_id,
+                pdf_entry.is_some(),
+                self.get_blob(&entry.hash, &entry.id).await,
+            )?,
+            None => None,
+        };
+        let pages = plan_manifest_page_entries(&doc_entries, content.as_deref(), pdf_entry);
+        let pdf = pdf_entry.map(|entry| {
+            pdf_backing_from_entries(
+                entry,
+                content.as_deref().map(content_pdf_slots).unwrap_or_default(),
+                &doc_entries,
+            )
+        });
+
+        Ok(Manifest {
+            uuid: doc_id.to_owned(),
+            name: meta.visible_name.unwrap_or_default(),
+            snapshot_hash,
+            pages,
+            content,
+            metadata,
+            pdf,
+        })
     }
 
     /// Full content fetch plus the tablet's complete PDF page map when this
@@ -482,7 +573,7 @@ impl SyncClient {
     /// stored this hash under (e.g. `root.docSchema`, `<docID>.docSchema`,
     /// `<docID>.metadata`).
     pub async fn get_blob(&self, hash: &str, rm_filename: &str) -> Result<Vec<u8>> {
-        let url = files_url(hash);
+        let url = self.files_url(hash);
         tracing::debug!(method = "GET", url = %url, rm_filename = rm_filename, "sync_v3 blob fetch");
         let mut headers = self.auth_headers()?;
         headers.insert(
@@ -513,7 +604,7 @@ impl SyncClient {
 
     /// Fetch a blob by its content hash without buffering it in memory.
     pub async fn get_blob_stream(&self, hash: &str, rm_filename: &str) -> Result<BlobStream> {
-        let url = files_url(hash);
+        let url = self.files_url(hash);
         tracing::debug!(method = "GET", url = %url, rm_filename = rm_filename, "sync_v3 blob stream fetch");
         let mut headers = self.auth_headers()?;
         headers.insert(
@@ -577,7 +668,7 @@ impl SyncClient {
                 .map_err(|e| Error::Config(format!("bad x-goog-hash: {e}")))?,
         );
 
-        let url = files_url(hash);
+        let url = self.files_url(hash);
         tracing::debug!(
             method = "PUT",
             url = %url,
@@ -680,7 +771,7 @@ impl SyncClient {
 
         let resp = self
             .http
-            .put(root_url())
+            .put(self.root_url())
             .headers(headers)
             .body(body)
             .send()
@@ -956,6 +1047,17 @@ pub struct PdfPageSlot {
     pub rm_hash: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub uuid: String,
+    pub name: String,
+    pub snapshot_hash: String,
+    pub pages: Vec<PageEntry>,
+    pub content: Option<Vec<u8>>,
+    pub metadata: Vec<u8>,
+    pub pdf: Option<PdfBacking>,
+}
+
 /// One parsed page of a [`DocBundle`].
 #[derive(Debug, Clone)]
 pub struct PageContent {
@@ -1134,6 +1236,74 @@ fn select_page_entries<'a>(
             .filter(|e| page_uuid_of(&e.id).is_some_and(|pid| page_order.iter().all(|p| p != pid))),
     );
     out
+}
+
+fn plan_manifest_page_entries(
+    doc_entries: &[IndexEntry],
+    content: Option<&[u8]>,
+    pdf_entry: Option<&IndexEntry>,
+) -> Vec<PageEntry> {
+    let slots = pdf_entry
+        .and(content)
+        .map(content_pdf_slots)
+        .unwrap_or_default();
+    let page_order = if slots.is_empty() {
+        content.map(content_page_order).unwrap_or_default()
+    } else {
+        slots.iter().map(|(uuid, _)| uuid.clone()).collect()
+    };
+    let ordered = select_page_entries(doc_entries, &page_order);
+    let mut pages: Vec<PageEntry> = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| PageEntry {
+            ordinal: u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX),
+            page_uuid: page_uuid_of(&entry.id).unwrap_or_default().to_owned(),
+            blob_hash: entry.hash.clone(),
+            size: entry.size,
+            page_no: 0,
+            rm_filename: entry.id.clone(),
+        })
+        .collect();
+
+    if slots.is_empty() {
+        for page in &mut pages {
+            page.page_no = page.ordinal;
+        }
+        return pages;
+    }
+
+    let mut assigned = vec![false; pages.len()];
+    let slot_hashes: Vec<Option<&str>> = slots
+        .iter()
+        .map(|(page_uuid, _)| {
+            doc_entries
+                .iter()
+                .find(|entry| page_uuid_of(&entry.id) == Some(page_uuid.as_str()))
+                .map(|entry| entry.hash.as_str())
+        })
+        .collect();
+    for (slot_index, slot_hash) in slot_hashes.into_iter().enumerate() {
+        let Some(slot_hash) = slot_hash else {
+            continue;
+        };
+        if let Some((page_index, page)) = pages
+            .iter_mut()
+            .enumerate()
+            .find(|(index, page)| !assigned[*index] && page.blob_hash == slot_hash)
+        {
+            page.page_no = u32::try_from(slot_index.saturating_add(1)).unwrap_or(u32::MAX);
+            assigned[page_index] = true;
+        }
+    }
+    let mut tail = u32::try_from(slots.len()).unwrap_or(u32::MAX);
+    for (index, page) in pages.iter_mut().enumerate() {
+        if !assigned[index] {
+            tail = tail.saturating_add(1);
+            page.page_no = tail;
+        }
+    }
+    pages
 }
 
 /// `<doc-uuid>/<page-uuid>.rm` → `<page-uuid>`.
@@ -2011,8 +2181,55 @@ mod tests {
     #[test]
     fn urls_anchor_to_sync_host() {
         assert!(SYNC_HOST.contains("remarkable.com"));
-        assert!(root_url().starts_with(SYNC_HOST));
-        assert!(files_url("abc").starts_with(SYNC_HOST));
-        assert!(files_url("abc").ends_with("/abc"));
+        let client = SyncClient::new("token").unwrap();
+        assert!(client.root_url().starts_with(SYNC_HOST));
+        assert!(client.files_url("abc").starts_with(SYNC_HOST));
+        assert!(client.files_url("abc").ends_with("/abc"));
+    }
+
+    #[test]
+    fn manifest_page_entries_follow_content_order_and_number_pdf_slots() {
+        let uuid1 = "00000000-0000-4000-8000-000000000001";
+        let uuid2 = "00000000-0000-4000-8000-000000000002";
+        let uuid3 = "00000000-0000-4000-8000-000000000003";
+        let placeholder = "00000000-0000-4000-8000-000000000099";
+        let entry = |uuid: &str, hash: &str| IndexEntry {
+            hash: hash.to_owned(),
+            id: format!("doc/{uuid}.rm"),
+            subfiles: 0,
+            size: 10,
+        };
+        let pdf = IndexEntry {
+            hash: "pdf-hash".into(),
+            id: "doc.pdf".into(),
+            subfiles: 0,
+            size: 20,
+        };
+        let entries = vec![
+            entry(uuid1, "hash-1"),
+            entry(uuid2, "hash-2"),
+            entry(uuid3, "hash-3"),
+            pdf.clone(),
+        ];
+        let content = serde_json::to_vec(&serde_json::json!({
+            "cPages": {"pages": [
+                {"id": uuid2, "redir": {"value": 0}},
+                {"id": placeholder, "redir": {"value": 1}},
+                {"id": uuid1}
+            ]}
+        }))
+        .unwrap();
+
+        let pages = plan_manifest_page_entries(&entries, Some(&content), Some(&pdf));
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].page_uuid, uuid2);
+        assert_eq!(pages[0].ordinal, 1);
+        assert_eq!(pages[0].page_no, 1);
+        assert_eq!(pages[1].page_uuid, uuid1);
+        assert_eq!(pages[1].ordinal, 2);
+        assert_eq!(pages[1].page_no, 3);
+        assert_eq!(pages[2].page_uuid, uuid3);
+        assert_eq!(pages[2].ordinal, 3);
+        assert_eq!(pages[2].page_no, 4);
     }
 }
