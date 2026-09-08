@@ -95,6 +95,8 @@ pub mod bbox;
 pub mod scene;
 pub mod svg;
 pub mod text;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub use bbox::Bbox;
 pub use scene::SceneGraph;

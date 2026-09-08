@@ -11,6 +11,9 @@ rust-version = "1.74"
 name = "rr"
 path = "src/lib.rs"
 
+[features]
+test-support = []
+
 [[bin]]
 name = "rr"
 path = "src/main.rs"

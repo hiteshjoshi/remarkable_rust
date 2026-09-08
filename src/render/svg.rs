@@ -146,7 +146,14 @@ impl<'a> LayoutPlan<'a> {
 
     /// Emit the layout as a stand-alone SVG document.
     pub fn to_svg(&self) -> String {
-        emit_svg(self)
+        emit_svg(self, None)
+    }
+
+    /// Emit the layout while including only strokes whose vertical extent
+    /// intersects the requested pixel band.
+    pub fn to_svg_band(&self, y0_px: u32, y1_px: u32) -> String {
+        let vb_y = self.viewport.1;
+        emit_svg(self, Some((vb_y + y0_px as f32, vb_y + y1_px as f32)))
     }
 }
 
@@ -198,9 +205,10 @@ pub fn to_svg(blocks: &[Block], opts: &SvgOptions) -> String {
 
 /// Emit a precomputed [`LayoutPlan`] as SVG. Pure string formatting —
 /// no scene-graph computation happens here.
-fn emit_svg(plan: &LayoutPlan<'_>) -> String {
+fn emit_svg(plan: &LayoutPlan<'_>, y_filter: Option<(f32, f32)>) -> String {
     let (vb_x, vb_y, vb_w, vb_h) = plan.viewport;
-    let mut out = String::with_capacity(estimate_capacity(&plan.live));
+    let capacity = y_filter.map_or_else(|| estimate_capacity(&plan.live), |_| 256);
+    let mut out = String::with_capacity(capacity);
     let _ = writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     let _ = writeln!(
         out,
@@ -241,6 +249,15 @@ fn emit_svg(plan: &LayoutPlan<'_>) -> String {
                 continue;
             }
             let (dx, dy) = plan.scene.stroke_offset(s.parent_id);
+            if let Some((band_y0, band_y1)) = y_filter {
+                const PAD: f32 = 64.0;
+                let bbox = Bbox::from_line(line);
+                let stroke_y0 = bbox.y_min + dy - PAD;
+                let stroke_y1 = bbox.y_max + dy + PAD;
+                if stroke_y1 < band_y0 || stroke_y0 > band_y1 {
+                    continue;
+                }
+            }
             write_stroke(&mut out, line, dx, dy, &plan.opts);
         }
     }
@@ -435,6 +452,33 @@ mod tests {
         assert!(svg.contains("20.000,3.000"));
         // Black fineliner.
         assert!(svg.contains(r##"stroke="#000000""##));
+    }
+
+    #[test]
+    fn to_svg_band_full_range_equals_to_svg() {
+        let blocks = vec![
+            line_item(17, 0, vec![(0.0, 100.0), (20.0, 120.0)]),
+            line_item(18, 3, vec![(0.0, 900.0), (20.0, 920.0)]),
+            line_item(17, 0, vec![(0.0, 1_800.0), (20.0, 1_820.0)]),
+        ];
+        let plan = LayoutPlan::new(&blocks, SvgOptions::default());
+        let height = plan.viewport.3.round() as u32;
+
+        assert_eq!(plan.to_svg_band(0, height), plan.to_svg());
+    }
+
+    #[test]
+    fn to_svg_band_excludes_strokes_outside_range() {
+        let blocks = vec![
+            line_item(17, 0, vec![(0.0, 100.0), (20.0, 120.0)]),
+            line_item(17, 0, vec![(0.0, 5_000.0), (20.0, 5_020.0)]),
+        ];
+        let plan = LayoutPlan::new(&blocks, SvgOptions::default());
+
+        assert_eq!(plan.to_svg_band(0, 1_000).matches("<polyline").count(), 1);
+        let lower = plan.to_svg_band(4_000, 6_000);
+        assert_eq!(lower.matches("<polyline").count(), 1);
+        assert!(lower.contains("5000.000"));
     }
 
     fn line_item(tool: u32, color: u32, pts: Vec<(f32, f32)>) -> Block {

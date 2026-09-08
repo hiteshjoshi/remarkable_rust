@@ -42,6 +42,7 @@ pub mod token_store;
 pub mod v6;
 
 pub use error::{Error, Result};
+pub use raster::{pixmap_rows, rgba_to_png, svg_to_pixmap_band};
 pub use reading::{
     classify, page_has_ink, page_kind, page_to_markdown, render_page_pixmap, render_page_png,
     ContentKind, PageKind,

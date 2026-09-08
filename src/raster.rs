@@ -131,6 +131,58 @@ pub fn svg_to_pixmap(svg: &str) -> Result<tiny_skia::Pixmap> {
     Ok(pixmap)
 }
 
+/// Rasterize a vertically cropped view of an SVG without allocating the
+/// SVG's full-height pixmap. `crop_y` is an integer pixel offset in the
+/// already-scaled SVG viewport, which keeps overlapping band rows identical.
+pub fn svg_to_pixmap_band(
+    svg: &str,
+    width: u32,
+    height: u32,
+    crop_y: u32,
+) -> Result<tiny_skia::Pixmap> {
+    if width == 0 || height == 0 {
+        return Err(Error::Convert("band svg has zero dimension".into()));
+    }
+    let opt = usvg::Options {
+        fontdb: fontdb(),
+        ..usvg::Options::default()
+    };
+    let tree =
+        usvg::Tree::from_str(svg, &opt).map_err(|e| Error::Convert(format!("svg parse: {e}")))?;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| Error::Convert(format!("band pixmap alloc {width}×{height}")))?;
+    pixmap.fill(tiny_skia::Color::WHITE);
+    let translate_y = -(crop_y as f32);
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_translate(0.0, translate_y),
+        &mut pixmap.as_mut(),
+    );
+    Ok(pixmap)
+}
+
+/// Copy a contiguous row range from a pixmap into a tightly packed RGBA buffer.
+pub fn pixmap_rows(pixmap: &tiny_skia::Pixmap, first_row: u32, row_count: u32) -> Result<Vec<u8>> {
+    let row_bytes = pixmap.width() as usize * 4;
+    let start = first_row as usize * row_bytes;
+    let len = row_count as usize * row_bytes;
+    pixmap
+        .data()
+        .get(start..start.saturating_add(len))
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| Error::Convert("pixmap row range out of bounds".into()))
+}
+
+/// Encode a tightly packed RGBA page buffer as PNG.
+pub fn rgba_to_png(rgba: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>> {
+    let size = tiny_skia::IntSize::from_wh(width, height)
+        .ok_or_else(|| Error::Convert("rgba page has zero dimension".into()))?;
+    tiny_skia::Pixmap::from_vec(rgba, size)
+        .ok_or_else(|| Error::Convert("rgba page buffer has the wrong length".into()))?
+        .encode_png()
+        .map_err(|e| Error::Convert(format!("page png encode: {e}")))
+}
+
 /// Rasterize an SVG string to PNG bytes.
 pub fn svg_to_png(svg: &str) -> Result<Vec<u8>> {
     svg_to_pixmap(svg)?
