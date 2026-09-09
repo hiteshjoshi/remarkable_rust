@@ -6,13 +6,16 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde_json::Value;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct PageTag {
     pub page_uuid: String,
-    /// 1-based display position of the page among non-deleted pages, in the
-    /// order the tablet shows them. This is the `page_no` a caller passes to
-    /// `fetch_page_chunks`. PDF slot mapping can legitimately differ because
-    /// inserted pages and missing `.rm` blobs are represented separately.
+    /// 1-based display position among pages whose numeric `deleted.value` is
+    /// absent or zero, in tablet display order. Only values >= 1 are deleted.
+    /// This is the `page_no` a caller passes to `fetch_page_chunks`. PDF slot
+    /// mapping can differ because inserted pages and missing `.rm` blobs are
+    /// represented separately.
     pub page_no: u32,
     pub tag: String,
 }
@@ -39,12 +42,17 @@ pub fn parse_content_tags(bytes: &[u8]) -> ContentTags {
         .and_then(serde_json::Value::as_array)
     {
         for page in pages {
+            if page
+                .pointer("/deleted/value")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                >= 1
+            {
+                continue;
+            }
             let Some(page) = page.as_object() else {
                 continue;
             };
-            if page.contains_key("deleted") {
-                continue;
-            }
             let Some(page_uuid) = page.get("id").and_then(serde_json::Value::as_str) else {
                 continue;
             };
@@ -161,6 +169,50 @@ mod tests {
                 page_no: 2,
                 tag: "y".into()
             }]
+        );
+    }
+
+    #[test]
+    fn zero_deleted_value_is_counted_as_a_live_page() {
+        let parsed = parse_content_tags(
+            br#"{"cPages":{"pages":[{"id":"p1"},{"id":"p2","deleted":{"value":0}},{"id":"p3"}]},"pageTags":[{"name":"x","pageId":"p2"},{"name":"y","pageId":"p3"}]}"#,
+        );
+        assert_eq!(
+            parsed.page_tags,
+            [
+                PageTag {
+                    page_uuid: "p2".into(),
+                    page_no: 2,
+                    tag: "x".into()
+                },
+                PageTag {
+                    page_uuid: "p3".into(),
+                    page_no: 3,
+                    tag: "y".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_numeric_deleted_is_not_a_tombstone() {
+        let parsed = parse_content_tags(
+            br#"{"cPages":{"pages":[{"id":"p1"},{"id":"p2","deleted":true},{"id":"p3"}]},"pageTags":[{"name":"x","pageId":"p2"},{"name":"y","pageId":"p3"}]}"#,
+        );
+        assert_eq!(
+            parsed.page_tags,
+            [
+                PageTag {
+                    page_uuid: "p2".into(),
+                    page_no: 2,
+                    tag: "x".into()
+                },
+                PageTag {
+                    page_uuid: "p3".into(),
+                    page_no: 3,
+                    tag: "y".into()
+                },
+            ]
         );
     }
 
