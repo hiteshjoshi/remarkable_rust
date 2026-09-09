@@ -24,6 +24,7 @@
 pub mod cli;
 pub mod cloud_api;
 pub mod config;
+pub mod content_tags;
 pub mod device_auth;
 pub mod epub;
 pub mod error;
@@ -41,6 +42,7 @@ pub mod sync_v3;
 pub mod token_store;
 pub mod v6;
 
+pub use content_tags::{parse_content_tags, ContentTags, PageTag};
 pub use error::{Error, Result};
 pub use raster::{pixmap_rows, rgba_to_png, svg_to_pixmap_band};
 pub use reading::{

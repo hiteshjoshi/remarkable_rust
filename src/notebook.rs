@@ -808,11 +808,12 @@ struct DocContent {
     orientation: String,
     #[serde(rename = "pageCount")]
     page_count: i32,
-    #[serde(rename = "pageTags")]
-    page_tags: Vec<String>,
+    #[serde(default, rename = "pageTags")]
+    page_tags: Vec<ContentPageTagEntry>,
     #[serde(rename = "sizeInBytes")]
     size_in_bytes: String,
-    tags: Vec<String>,
+    #[serde(default)]
+    tags: Vec<ContentTagEntry>,
     #[serde(rename = "textAlignment")]
     text_alignment: String,
     #[serde(rename = "textScale")]
@@ -821,6 +822,20 @@ struct DocContent {
     zoom_mode: String,
     #[serde(rename = "cPages")]
     c_pages: CPages,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct ContentTagEntry {
+    name: String,
+    timestamp: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct ContentPageTagEntry {
+    name: String,
+    #[serde(rename = "pageId")]
+    page_id: String,
+    timestamp: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -906,6 +921,30 @@ mod tests {
         assert!(!bundle.pages[0].rm_bytes.is_empty());
         // The .rm bytes must parse back as a v6 file.
         crate::v6::parse(&bundle.pages[0].rm_bytes).expect("rm bytes parse");
+    }
+
+    #[test]
+    fn content_object_tags_round_trip_and_push_stays_empty() {
+        let opts = BundleOptions::new("Tags", vec![PageInput::from_markdown("tagged")]);
+        let bundle = Bundle::build(&opts).unwrap();
+        let pushed: serde_json::Value = serde_json::from_str(&bundle.content_json).unwrap();
+        assert_eq!(pushed["pageTags"], serde_json::json!([]));
+        assert_eq!(pushed["tags"], serde_json::json!([]));
+
+        let mut content: serde_json::Value = pushed;
+        content["tags"] = serde_json::json!([{"name":"todo","timestamp":1700000000000_i64}]);
+        content["pageTags"] = serde_json::json!([{
+            "name":"important",
+            "pageId":"page-uuid",
+            "timestamp":1700000000001_i64
+        }]);
+        let decoded: DocContent = serde_json::from_value(content).unwrap();
+        let encoded = serde_json::to_value(decoded).unwrap();
+        assert_eq!(encoded["tags"][0]["name"], "todo");
+        assert_eq!(encoded["tags"][0]["timestamp"], 1700000000000_i64);
+        assert_eq!(encoded["pageTags"][0]["name"], "important");
+        assert_eq!(encoded["pageTags"][0]["pageId"], "page-uuid");
+        assert_eq!(encoded["pageTags"][0]["timestamp"], 1700000000001_i64);
     }
 
     #[test]

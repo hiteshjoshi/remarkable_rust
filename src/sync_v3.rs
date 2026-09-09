@@ -385,6 +385,11 @@ impl SyncClient {
             )?,
             None => None,
         };
+        let content_hash = content_entry_hash(&doc_entries);
+        let tags = content
+            .as_deref()
+            .map(crate::content_tags::parse_content_tags)
+            .unwrap_or_default();
         let pages = plan_manifest_page_entries(&doc_entries, content.as_deref(), pdf_entry);
         let pdf = pdf_entry.map(|entry| {
             pdf_backing_from_entries(
@@ -398,6 +403,8 @@ impl SyncClient {
             uuid: doc_id.to_owned(),
             name: meta.visible_name.unwrap_or_default(),
             snapshot_hash,
+            tags,
+            content_hash,
             pages,
             content,
             metadata,
@@ -541,6 +548,7 @@ impl SyncClient {
         // extra fetch per doc, which doubled the list cost and timed out
         // large libraries.
         let file_type = file_type_from_components(&doc_entries);
+        let content_hash = content_entry_hash(&doc_entries);
 
         // The cloud stores soft-deletes with `deleted: true` but still keeps
         // them in the root index for a while. Surface them as a separate
@@ -555,11 +563,26 @@ impl SyncClient {
             // Device stores lastModified as a stringified epoch-ms; parse to
             // i64, degrading absent/non-numeric values to None.
             last_modified: meta.last_modified.as_deref().and_then(|s| s.parse::<i64>().ok()),
+            content_hash,
             // The root index entry's hash for this doc — already in hand
             // (we used it above to fetch the doc's `.docSchema`). This is the
             // content-address hash that moves iff the doc's content changed.
             hash: entry.hash.clone(),
         })
+    }
+
+    /// Fetch ONE `.content` blob by its content-address hash (as reported in
+    /// [`DocumentInfo::content_hash`]) and parse its native tags. One upstream
+    /// GET, no root/index walk — callers already hold the hash from the list.
+    pub async fn fetch_content_tags(
+        &self,
+        doc_id: &str,
+        content_hash: &str,
+    ) -> Result<crate::content_tags::ContentTags> {
+        let bytes = self
+            .get_blob(content_hash, &format!("{doc_id}.content"))
+            .await?;
+        Ok(crate::content_tags::parse_content_tags(&bytes))
     }
 
     /// Fetch a blob by its content hash.
@@ -947,6 +970,12 @@ pub struct DocumentInfo {
     /// `None` if absent or unparseable. The tablet's own notion of when the
     /// doc last changed — surfaced so callers can order/answer time queries.
     pub last_modified: Option<i64>,
+    /// The content-address hash of this doc's `<uuid>.content` blob from the
+    /// per-doc index, i.e. the blob that holds the tag data; `None` when the
+    /// doc has no `.content` entry. It moves iff the `.content` JSON changed
+    /// (tags, page order, settings) and is much quieter than [`Self::hash`],
+    /// which moves on every stroke.
+    pub content_hash: Option<String>,
     /// The doc's content-address hash from the root index entry. Changes iff
     /// the doc's content changed, so it's THE signal for incremental sync:
     /// callers persist it and only re-fetch a doc whose hash moved.
@@ -1052,6 +1081,8 @@ pub struct Manifest {
     pub uuid: String,
     pub name: String,
     pub snapshot_hash: String,
+    pub tags: crate::content_tags::ContentTags,
+    pub content_hash: Option<String>,
     pub pages: Vec<PageEntry>,
     pub content: Option<Vec<u8>>,
     pub metadata: Vec<u8>,
@@ -1097,6 +1128,13 @@ fn file_type_from_components(doc_entries: &[IndexEntry]) -> String {
         "notebook"
     }
     .to_string()
+}
+
+fn content_entry_hash(doc_entries: &[IndexEntry]) -> Option<String> {
+    doc_entries
+        .iter()
+        .find(|entry| entry.id.ends_with(".content"))
+        .map(|entry| entry.hash.clone())
 }
 
 /// Pull the display-order page-uuid list out of a `.content` blob.
@@ -1590,6 +1628,7 @@ mod tests {
             deleted: false,
             file_type: "notebook".into(),
             last_modified: None,
+            content_hash: None,
             hash: entry.hash.clone(),
         }
     }
@@ -1861,6 +1900,7 @@ mod tests {
             deleted: false,
             file_type: String::new(),
             last_modified: None,
+            content_hash: None,
             hash: "root-folder-hash".into(),
         };
         let nested_folder = DocumentInfo {
@@ -1939,6 +1979,62 @@ mod tests {
     fn content_page_order_tolerates_garbage() {
         assert!(content_page_order(b"not json").is_empty());
         assert!(content_page_order(br#"{"pages": 7}"#).is_empty());
+    }
+
+    #[test]
+    fn document_info_carries_content_entry_hash() {
+        let entries = vec![
+            IndexEntry {
+                hash: "metadata-hash".into(),
+                id: "doc.metadata".into(),
+                subfiles: 0,
+                size: 1,
+            },
+            IndexEntry {
+                hash: "content-hash".into(),
+                id: "doc.content".into(),
+                subfiles: 0,
+                size: 1,
+            },
+        ];
+        assert_eq!(
+            content_entry_hash(&entries).as_deref(),
+            Some("content-hash")
+        );
+        assert_eq!(content_entry_hash(&entries[..1]), None);
+    }
+
+    #[test]
+    fn manifest_page_no_matches_content_tag_page_no() {
+        const PAGE_ONE: &str = "11111111-1111-4111-8111-111111111111";
+        const PAGE_TWO: &str = "22222222-2222-4222-8222-222222222222";
+        const PAGE_THREE: &str = "33333333-3333-4333-8333-333333333333";
+        let page_entry = |page_uuid: &str| IndexEntry {
+            hash: format!("hash-{page_uuid}"),
+            id: format!("doc/{page_uuid}.rm"),
+            subfiles: 0,
+            size: 1,
+        };
+        let content = format!(
+            r#"{{
+                "cPages":{{"pages":[
+                    {{"id":"{PAGE_ONE}"}},
+                    {{"id":"{PAGE_TWO}","deleted":{{"value":1}}}},
+                    {{"id":"{PAGE_THREE}"}}
+                ]}},
+                "pageTags":[{{"name":"important","pageId":"{PAGE_THREE}"}}]
+            }}"#
+        );
+        let entries = vec![page_entry(PAGE_ONE), page_entry(PAGE_THREE)];
+
+        let pages = plan_manifest_page_entries(&entries, Some(content.as_bytes()), None);
+        let tags = crate::content_tags::parse_content_tags(content.as_bytes());
+        let tagged = tags.page_tags.first().expect("tagged page");
+        let planned = pages
+            .iter()
+            .find(|page| page.page_uuid == tagged.page_uuid)
+            .expect("planned page");
+        assert_eq!(tagged.page_no, planned.page_no);
     }
 
     #[test]
