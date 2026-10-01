@@ -27,6 +27,11 @@ use crate::v6::page::{Device, PageOptions};
 /// characters on the tablet.
 pub(crate) const INLINE_IMAGE_TEXT_SPACER: &str = "\u{1e}RR_INLINE_IMAGE_SPACER\u{1f}";
 
+pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+// Sanity ceiling because the float-to-usize cast saturates.
+const MAX_MARKDOWN_RESERVATION_LINES: usize = 400;
+
 /// One markdown page in a multi-page notebook.
 #[derive(Debug, Clone)]
 pub struct PageInput {
@@ -304,9 +309,9 @@ impl PageImageInput {
         let (w_px, h_px) = png_dimensions(&png_bytes)?;
         if w_px == 0
             || h_px == 0
-            || w_px > 16_384
-            || h_px > 16_384
-            || u64::from(w_px) * u64::from(h_px) > 64 * 1024 * 1024
+            || w_px > MAX_IMAGE_DIMENSION
+            || h_px > MAX_IMAGE_DIMENSION
+            || u64::from(w_px) * u64::from(h_px) > MAX_IMAGE_PIXELS
         {
             return None;
         }
@@ -331,7 +336,7 @@ impl PageImageInput {
         let gap = (self.h * 0.15).max(40.0);
         // `from_png_after_markdown` leaves 80 units before the image; reserve
         // that lead-in as well as the image and its trailing gap.
-        ((80.0 + self.h + gap) / 52.0).ceil() as usize
+        (((80.0 + self.h + gap) / 52.0).ceil() as usize).min(MAX_MARKDOWN_RESERVATION_LINES)
     }
 
     /// Append invisible native paragraph markers that make typed text after
@@ -900,6 +905,65 @@ struct Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_reservation_lines_clamps_infinite_height() {
+        let image = PageImageInput {
+            png_bytes: Vec::new(),
+            x: 0.0,
+            y: 0.0,
+            w: 900.0,
+            h: f32::INFINITY,
+        };
+        assert_eq!(
+            image.markdown_reservation_lines(),
+            MAX_MARKDOWN_RESERVATION_LINES
+        );
+    }
+
+    #[test]
+    fn markdown_reservation_lines_clamps_large_finite_height() {
+        let image = PageImageInput {
+            png_bytes: Vec::new(),
+            x: 0.0,
+            y: 0.0,
+            w: 900.0,
+            h: 1e20,
+        };
+        assert_eq!(
+            image.markdown_reservation_lines(),
+            MAX_MARKDOWN_RESERVATION_LINES
+        );
+    }
+
+    #[test]
+    fn append_markdown_reservation_terminates_for_infinite_height() {
+        let image = PageImageInput {
+            png_bytes: Vec::new(),
+            x: 0.0,
+            y: 0.0,
+            w: 900.0,
+            h: f32::INFINITY,
+        };
+        let mut markdown = String::new();
+        image.append_markdown_reservation(&mut markdown);
+        assert_eq!(
+            markdown.len(),
+            MAX_MARKDOWN_RESERVATION_LINES * (INLINE_IMAGE_TEXT_SPACER.len() + 2)
+        );
+    }
+
+    #[test]
+    fn markdown_reservation_lines_preserves_normal_height() {
+        let image = PageImageInput {
+            png_bytes: Vec::new(),
+            x: 0.0,
+            y: 0.0,
+            w: 900.0,
+            h: 600.0,
+        };
+        assert_eq!(image.markdown_reservation_lines(), 15);
+    }
 
     #[test]
     fn page_idx_label_increments() {
