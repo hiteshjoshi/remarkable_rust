@@ -366,6 +366,9 @@ fn extract_paragraphs(rt: &RootTextBlock) -> Vec<(ParagraphStyle, String)> {
     paras
 }
 
+/// At `part2 == u64::MAX`, saturation gives every char in the run the same CrdtId.
+/// Downstream dedup and cutout hashing key off these ids, so collisions drop chars,
+/// not reorder them. If observed in the wild, fail the parse rather than saturate.
 fn text_char_id(base: CrdtId, offset: usize) -> CrdtId {
     CrdtId {
         part1: base.part1,
