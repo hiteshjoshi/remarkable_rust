@@ -241,6 +241,102 @@ fn declared_length_past_eof_is_rejected() {
     );
 }
 
+fn author_count_file(payload: &[u8]) -> Vec<u8> {
+    v6::encode(&[Block::Raw {
+        block_type: 0x09,
+        min_version: 0,
+        current_version: 0,
+        payload: payload.to_vec(),
+    }])
+    .unwrap()
+}
+
+fn root_text_count_file(items: &[u8], styles: &[u8]) -> Vec<u8> {
+    let mut w = v6::TaggedWriter::new();
+    w.write_header();
+    w.write_block(0x07, 1, 1, |w| {
+        w.write_id(1, v6::CrdtId::ZERO);
+        w.write_subblock(2, |w| {
+            for (index, payload) in [(1, items), (2, styles)] {
+                w.write_subblock(index, |w| {
+                    w.write_subblock(1, |w| {
+                        w.write_raw_bytes(payload);
+                        Ok(())
+                    })
+                })?;
+            }
+            Ok(())
+        })?;
+        w.write_subblock(3, |w| {
+            w.write_raw_bytes(&[0; 16]);
+            Ok(())
+        })?;
+        w.write_f32_tagged(4, 100.0);
+        Ok(())
+    })
+    .unwrap();
+    w.into_bytes()
+}
+
+#[test]
+fn oversized_author_count_is_rejected() {
+    assert!(v6::parse(&author_count_file(&[0])).is_ok());
+    for count in [1_000_000_000, 1 << 63, u64::MAX] {
+        let mut payload = Vec::new();
+        v6::stream::Stream::write_varuint_into(&mut payload, count);
+        let result = v6::parse(&author_count_file(&payload));
+        assert!(matches!(result, Err(rr::Error::V6Format(msg)) if msg.contains("author count")));
+    }
+}
+
+#[test]
+fn oversized_root_text_item_count_is_rejected() {
+    assert!(v6::parse(&root_text_count_file(&[0], &[0])).is_ok());
+    for count in [1, 1_000_000_000, 1 << 63, u64::MAX] {
+        let mut payload = Vec::new();
+        v6::stream::Stream::write_varuint_into(&mut payload, count);
+        let result = v6::parse(&root_text_count_file(&payload, &[0]));
+        assert!(matches!(result, Err(rr::Error::V6Format(msg)) if msg.contains("text item count")));
+    }
+}
+
+#[test]
+fn oversized_root_text_style_count_is_rejected() {
+    for count in [1, 1_000_000_000, 1 << 63, u64::MAX] {
+        let mut payload = Vec::new();
+        v6::stream::Stream::write_varuint_into(&mut payload, count);
+        let result = v6::parse(&root_text_count_file(&[0], &payload));
+        assert!(matches!(result, Err(rr::Error::V6Format(msg)) if msg.contains("text style count")));
+    }
+}
+
+#[test]
+fn truncated_counted_elements_are_rejected() {
+    // Counts fit the byte budget, but the UUID, item ID and style ID are incomplete.
+    for bytes in [
+        author_count_file(&[1, 0x0c, 1, 0, 0, 0, 16]),
+        root_text_count_file(&[1, 0x0c, 1, 0, 0, 0, 0x2f], &[0]),
+        root_text_count_file(&[0], &[1, 0]),
+    ] {
+        assert!(matches!(v6::parse(&bytes), Err(rr::Error::V6Format(_))));
+    }
+}
+
+#[test]
+fn legacy_short_header_is_rejected() {
+    use v6::legacy::{parse_legacy, LinesVersion};
+
+    for version in [LinesVersion::V3, LinesVersion::V5] {
+        for len in [0, 1, 42] {
+            let err = parse_legacy(&vec![0; len], version).unwrap_err();
+            assert!(matches!(err, rr::Error::V6Format(_)));
+            let message = err.to_string();
+            assert!(message.contains(&format!("{len} bytes")));
+            assert!(message.contains("requires 43"));
+        }
+    }
+}
+
 #[test]
 fn long_input_completes_in_time() {
     // Concatenate the same fixture multiple times — not a strictly

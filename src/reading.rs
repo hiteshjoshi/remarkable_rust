@@ -332,10 +332,7 @@ fn extract_paragraphs(rt: &RootTextBlock) -> Vec<(ParagraphStyle, String)> {
         for (offset, ch) in run.chars().enumerate() {
             // Chars within a run have implicit sequential ids from the
             // item's base id.
-            let id = CrdtId {
-                part1: item.item_id.part1,
-                part2: item.item_id.part2 + offset as u64,
-            };
+            let id = text_char_id(item.item_id, offset);
             if let Some(nl) = pending_key.take() {
                 // Absent entry means Plain, not "inherit from above" —
                 // same rule as the SVG text renderer.
@@ -367,6 +364,13 @@ fn extract_paragraphs(rt: &RootTextBlock) -> Vec<(ParagraphStyle, String)> {
         paras.push((style, text));
     }
     paras
+}
+
+fn text_char_id(base: CrdtId, offset: usize) -> CrdtId {
+    CrdtId {
+        part1: base.part1,
+        part2: base.part2.saturating_add(offset as u64),
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +490,18 @@ mod tests {
     fn round_trips_single_paragraph() {
         let blocks = text_block(markdown_to_root_text("just a plain line"));
         assert_eq!(page_to_markdown(&blocks).as_deref(), Some("just a plain line"));
+    }
+
+    #[test]
+    fn text_run_ids_saturate_at_u64_max() {
+        let id = CrdtId { part1: 1, part2: u64::MAX };
+        assert_eq!(text_char_id(id, 0), id);
+        assert_eq!(text_char_id(id, 1), id);
+        assert_eq!(text_char_id(id, 2), id);
+        assert_eq!(
+            text_char_id(CrdtId { part1: 1, part2: 10 }, 2),
+            CrdtId { part1: 1, part2: 12 }
+        );
     }
 
     #[test]

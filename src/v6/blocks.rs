@@ -252,7 +252,15 @@ pub struct AuthorIdsBlock {
 
 impl AuthorIdsBlock {
     fn from_stream(r: &mut TaggedReader<'_>, frame: &BlockFrame) -> Result<Self> {
-        let n = r.stream.read_varuint()? as usize;
+        let n = r.stream.read_varuint()?;
+        // Every author consumes at least one byte inside this block.
+        if n > r.bytes_remaining() as u64 {
+            return Err(Error::V6Format(format!(
+                "author count {n} exceeds remaining block bytes {}",
+                r.bytes_remaining()
+            )));
+        }
+        let n = n as usize;
         let mut authors = Vec::with_capacity(n);
         for _ in 0..n {
             r.read_subblock(0, |r| {
@@ -485,7 +493,15 @@ impl RootTextBlock {
         let (items, styles) = r.read_subblock(2, |r| {
             let items = r.read_subblock(1, |r| {
                 r.read_subblock(1, |r| {
-                    let n = r.stream.read_varuint()? as usize;
+                    let n = r.stream.read_varuint()?;
+                    // Every item consumes at least one byte inside this subblock.
+                    if n > r.bytes_remaining() as u64 {
+                        return Err(Error::V6Format(format!(
+                            "text item count {n} exceeds remaining subblock bytes {}",
+                            r.bytes_remaining()
+                        )));
+                    }
+                    let n = n as usize;
                     let mut out = Vec::with_capacity(n);
                     for _ in 0..n {
                         out.push(read_text_item(r)?);
@@ -496,7 +512,15 @@ impl RootTextBlock {
 
             let styles = r.read_subblock(2, |r| {
                 r.read_subblock(1, |r| {
-                    let n = r.stream.read_varuint()? as usize;
+                    let n = r.stream.read_varuint()?;
+                    // Every style consumes at least one byte inside this subblock.
+                    if n > r.bytes_remaining() as u64 {
+                        return Err(Error::V6Format(format!(
+                            "text style count {n} exceeds remaining subblock bytes {}",
+                            r.bytes_remaining()
+                        )));
+                    }
+                    let n = n as usize;
                     let mut out = Vec::with_capacity(n);
                     for _ in 0..n {
                         out.push(read_text_format(r)?);

@@ -38,6 +38,9 @@ pub enum Error {
     #[error("conversion error: {0}")]
     Convert(String),
 
+    #[error("document has too many pages: {pages} (limit {limit})")]
+    TooManyPages { pages: usize, limit: usize },
+
     #[error("v6 format error: {0}")]
     V6Format(String),
 

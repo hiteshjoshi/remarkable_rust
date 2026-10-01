@@ -81,7 +81,13 @@ pub fn detect_version(bytes: &[u8]) -> Result<LinesVersion> {
 /// Parse a v3 or v5 page into v6-shaped blocks.
 pub fn parse_legacy(bytes: &[u8], version: LinesVersion) -> Result<Vec<Block>> {
     debug_assert!(version != LinesVersion::V6);
-    let mut r = Stream::new(&bytes[HEADER_LEN..]);
+    let payload = bytes.get(HEADER_LEN..).ok_or_else(|| {
+        Error::V6Format(format!(
+            "file too short for a lines header: {} bytes (requires {HEADER_LEN})",
+            bytes.len()
+        ))
+    })?;
+    let mut r = Stream::new(payload);
 
     let layer_count = read_count(&mut r, "layer count")?;
     let mut blocks = Vec::new();

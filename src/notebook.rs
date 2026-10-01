@@ -515,7 +515,7 @@ impl Bundle {
                 id: page_uuid.to_string(),
                 idx: TimestampedString {
                     timestamp: idx_ts,
-                    value: page_idx_label(idx),
+                    value: page_idx_label(idx)?,
                 },
                 modifed: now_ms.clone(),
                 scroll_time: TimestampedString {
@@ -735,17 +735,19 @@ pub struct PagePaths {
 /// xochitl sorts pages by the `idx.value` string in document order. The
 /// device only cares that values are lex-sortable; we use a simple
 /// fixed-width "first letter increments every 26 pages" scheme — `ba`,
-/// `bb`, ..., `bz`, `ca`, `cb`, ..., `zz`. Plenty of room (650 pages) for
-/// any realistic markdown → notebook conversion.
-fn page_idx_label(idx: usize) -> String {
+/// `bb`, ..., `bz`, `ca`, `cb`, ..., `zz`. Reject indices beyond this
+/// scheme so mixed label widths cannot change the device's page order.
+fn page_idx_label(idx: usize) -> crate::Result<String> {
     const MAX: usize = 25 * 26;
-    assert!(
-        idx < MAX,
-        "page_idx_label supports up to {MAX} pages, got {idx}"
-    );
+    if idx >= MAX {
+        return Err(crate::Error::TooManyPages {
+            pages: idx.saturating_add(1),
+            limit: MAX,
+        });
+    }
     let first = b'b' + (idx / 26) as u8;
     let second = b'a' + (idx % 26) as u8;
-    format!("{}{}", first as char, second as char)
+    Ok(format!("{}{}", first as char, second as char))
 }
 
 // ---- JSON shapes ---------------------------------------------------------
@@ -901,12 +903,26 @@ mod tests {
 
     #[test]
     fn page_idx_label_increments() {
-        assert_eq!(page_idx_label(0), "ba");
-        assert_eq!(page_idx_label(1), "bb");
-        assert_eq!(page_idx_label(25), "bz");
-        assert_eq!(page_idx_label(26), "ca");
-        assert_eq!(page_idx_label(51), "cz");
-        assert_eq!(page_idx_label(52), "da");
+        assert_eq!(page_idx_label(0).unwrap(), "ba");
+        assert_eq!(page_idx_label(1).unwrap(), "bb");
+        assert_eq!(page_idx_label(25).unwrap(), "bz");
+        assert_eq!(page_idx_label(26).unwrap(), "ca");
+        assert_eq!(page_idx_label(51).unwrap(), "cz");
+        assert_eq!(page_idx_label(52).unwrap(), "da");
+        assert_eq!(page_idx_label(649).unwrap(), "zz");
+        for idx in 1..650 {
+            assert!(page_idx_label(idx - 1).unwrap() < page_idx_label(idx).unwrap());
+        }
+    }
+
+    #[test]
+    fn page_idx_label_rejects_too_many_pages() {
+        let err = page_idx_label(650).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::TooManyPages { pages: 651, limit: 650 }
+        ));
+        assert_eq!(err.to_string(), "document has too many pages: 651 (limit 650)");
     }
 
     #[test]
