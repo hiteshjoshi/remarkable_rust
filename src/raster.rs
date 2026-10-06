@@ -14,6 +14,84 @@ use std::sync::{Arc, OnceLock};
 use crate::error::{Error, Result};
 
 
+// Refuse a pathological raster BEFORE allocating it: a pixmap costs w*h*4 bytes
+// and is then filled and rendered into. Page geometry that blows the bounding
+// box out (extreme stroke coordinates, a corrupt block, an extended-canvas page)
+// can ask for hundreds of MB and take the whole container down mid-request.
+// The caller sees "Container suddenly disconnected": a crash, not a timeout,
+// so it earns no fetch strike and retries forever. Pixmap::new only returns None
+// when the allocation itself fails, far past the point the container has died.
+// A reMarkable page is ~1404x1872 (2.6M px), Paper Pro ~3.5M; 32M px (128 MB)
+// is ~9x the largest real page.
+const MAX_RASTER_PIXELS: u64 = 32_000_000;
+// Oversized v1 pages are scaled down to fit the cap rather than refused, but below
+// 0.35x handwriting is too small for OCR to read, so those still fail as raster_too_large.
+const MIN_FIT_SCALE: f64 = 0.35;
+const RASTER_ERR_SVG_PARSE: &str = "svg parse: ";
+const RASTER_ERR_ZERO_DIMENSION: &str = "svg has zero dimension";
+const RASTER_ERR_TOO_LARGE: &str = "raster too large: ";
+const RASTER_ERR_PIXMAP_ALLOC: &str = "pixmap alloc ";
+
+/// Safe, bounded classification of raster failures for downstream diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RasterErrorClass {
+    SvgParse,
+    ZeroDimension,
+    RasterTooLarge { width: u32, height: u32 },
+    PixmapAlloc,
+    Other,
+}
+
+impl RasterErrorClass {
+    pub fn detail_suffix(&self) -> String {
+        match self {
+            Self::SvgParse => "svg_parse".into(),
+            Self::ZeroDimension => "zero_dimension".into(),
+            Self::RasterTooLarge { width, height } => format!("raster_too_large:{width}x{height}"),
+            Self::PixmapAlloc => "pixmap_alloc".into(),
+            Self::Other => "other".into(),
+        }
+    }
+}
+
+/// Classify only rr raster errors; never expose their potentially sensitive text.
+pub fn classify_raster_error(e: &crate::Error) -> RasterErrorClass {
+    let Error::Convert(message) = e else {
+        return RasterErrorClass::Other;
+    };
+    if let Some(reason) = message.strip_prefix(RASTER_ERR_SVG_PARSE) {
+        // usvg rejects zero dimensions before a tree can reach our size check.
+        return if reason == usvg::Error::InvalidSize.to_string() {
+            RasterErrorClass::ZeroDimension
+        } else {
+            RasterErrorClass::SvgParse
+        };
+    }
+    if message == RASTER_ERR_ZERO_DIMENSION {
+        return RasterErrorClass::ZeroDimension;
+    }
+    if let Some(rest) = message.strip_prefix(RASTER_ERR_TOO_LARGE) {
+        let dimensions = rest
+            .split_whitespace()
+            .next()
+            .and_then(|dims| dims.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+        let (width, height) = dimensions.unwrap_or((0, 0));
+        return RasterErrorClass::RasterTooLarge { width, height };
+    }
+    if message.starts_with(RASTER_ERR_PIXMAP_ALLOC) {
+        return RasterErrorClass::PixmapAlloc;
+    }
+    RasterErrorClass::Other
+}
+
+fn raster_too_large(w: u32, h: u32) -> Error {
+    let pixels = w as u64 * h as u64;
+    Error::Convert(format!(
+        "{RASTER_ERR_TOO_LARGE}{w}x{h} = {pixels} px exceeds {MAX_RASTER_PIXELS}"
+    ))
+}
+
 // usvg re-exports its own `fontdb` so we route through it; otherwise we
 // end up with two versions of the crate at link time and the types diverge.
 type Fontdb = usvg::fontdb::Database;
@@ -93,41 +171,78 @@ fn set_first_available(db: &mut Fontdb, kind: FamilyKind, candidates: &[&str]) {
 /// Rasterize an SVG string to a pixmap. Returns an error if the SVG fails
 /// to parse or if pixmap allocation fails (e.g. zero-sized).
 pub fn svg_to_pixmap(svg: &str) -> Result<tiny_skia::Pixmap> {
+    let tree = parse_svg(svg)?;
+    let (w, h) = raster_dimensions(&tree)?;
+    if w as u64 * h as u64 > MAX_RASTER_PIXELS {
+        return Err(raster_too_large(w, h));
+    }
+    render_pixmap(&tree, w, h, tiny_skia::Transform::default())
+}
+
+/// Rasterize the whole SVG within the pixel cap, refusing scales below 0.35 for OCR fidelity.
+pub fn svg_to_pixmap_fit(svg: &str) -> Result<tiny_skia::Pixmap> {
+    let tree = parse_svg(svg)?;
+    let (w, h) = raster_dimensions(&tree)?;
+    let pixels = w as u64 * h as u64;
+    if pixels <= MAX_RASTER_PIXELS {
+        return render_pixmap(&tree, w, h, tiny_skia::Transform::default());
+    }
+    let scale = (MAX_RASTER_PIXELS as f64 / pixels as f64).sqrt();
+    if scale < MIN_FIT_SCALE {
+        return Err(raster_too_large(w, h));
+    }
+    let mut sw = ((w as f64 * scale).floor() as u32).max(1);
+    let mut sh = ((h as f64 * scale).floor() as u32).max(1);
+    while sw as u64 * sh as u64 > MAX_RASTER_PIXELS {
+        if sw >= sh {
+            sw -= 1;
+        } else {
+            sh -= 1;
+        }
+    }
+    tracing::warn!(
+        width = w,
+        height = h,
+        scaled_width = sw,
+        scaled_height = sh,
+        scale,
+        "scaling oversized SVG raster"
+    );
+    render_pixmap(
+        &tree,
+        sw,
+        sh,
+        tiny_skia::Transform::from_scale(sw as f32 / w as f32, sh as f32 / h as f32),
+    )
+}
+
+fn parse_svg(svg: &str) -> Result<usvg::Tree> {
     let opt = usvg::Options {
         fontdb: fontdb(),
         ..usvg::Options::default()
     };
+    usvg::Tree::from_str(svg, &opt).map_err(|e| Error::Convert(format!("{RASTER_ERR_SVG_PARSE}{e}")))
+}
 
-    let tree =
-        usvg::Tree::from_str(svg, &opt).map_err(|e| Error::Convert(format!("svg parse: {e}")))?;
-
+fn raster_dimensions(tree: &usvg::Tree) -> Result<(u32, u32)> {
     let size = tree.size().to_int_size();
     let (w, h) = (size.width(), size.height());
     if w == 0 || h == 0 {
-        return Err(Error::Convert("svg has zero dimension".into()));
+        return Err(Error::Convert(RASTER_ERR_ZERO_DIMENSION.into()));
     }
-    // Refuse a pathological raster BEFORE allocating it. A pixmap costs
-    // w*h*4 bytes and is then filled and rendered into; a page whose
-    // geometry blows the bounding box out (extreme stroke coordinates, a
-    // corrupt block) can ask for hundreds of MB and take the whole
-    // container down mid-request — the caller sees "Container suddenly
-    // disconnected", which is a crash, not a timeout, so it earns no
-    // fetch strike and retries forever. Pixmap::new only returns None
-    // when the allocation itself fails, which is far past the point the
-    // container has already died. A reMarkable page is ~1404x1872 (2.6M
-    // px); Paper Pro ~3.5M. 32M px (128 MB) is ~9x the largest real page
-    // — comfortably clear of anything legitimate.
-    const MAX_RASTER_PIXELS: u64 = 32_000_000;
-    let pixels = w as u64 * h as u64;
-    if pixels > MAX_RASTER_PIXELS {
-        return Err(Error::Convert(format!(
-            "raster too large: {w}x{h} = {pixels} px exceeds {MAX_RASTER_PIXELS}"
-        )));
-    }
+    Ok((w, h))
+}
+
+fn render_pixmap(
+    tree: &usvg::Tree,
+    w: u32,
+    h: u32,
+    transform: tiny_skia::Transform,
+) -> Result<tiny_skia::Pixmap> {
     let mut pixmap = tiny_skia::Pixmap::new(w, h)
-        .ok_or_else(|| Error::Convert(format!("pixmap alloc {w}×{h}")))?;
+        .ok_or_else(|| Error::Convert(format!("{RASTER_ERR_PIXMAP_ALLOC}{w}×{h}")))?;
     pixmap.fill(tiny_skia::Color::WHITE);
-    resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+    resvg::render(tree, transform, &mut pixmap.as_mut());
     Ok(pixmap)
 }
 
@@ -147,8 +262,8 @@ pub fn svg_to_pixmap_band(
         fontdb: fontdb(),
         ..usvg::Options::default()
     };
-    let tree =
-        usvg::Tree::from_str(svg, &opt).map_err(|e| Error::Convert(format!("svg parse: {e}")))?;
+    let tree = usvg::Tree::from_str(svg, &opt)
+        .map_err(|e| Error::Convert(format!("{RASTER_ERR_SVG_PARSE}{e}")))?;
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| Error::Convert(format!("band pixmap alloc {width}×{height}")))?;
     pixmap.fill(tiny_skia::Color::WHITE);
@@ -191,81 +306,4 @@ pub fn svg_to_png(svg: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rasterizes_simple_rectangle() {
-        // Pure shapes — no text, no fonts needed.
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">
-            <rect x="0" y="0" width="10" height="10" fill="black"/>
-        </svg>"#;
-        let png = svg_to_png(svg).expect("rasterize");
-        assert!(!png.is_empty());
-        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n", "must be a PNG");
-    }
-
-    /// Regression for the "empty table cells" bug: the SVG referenced
-    /// a font (Georgia) that wasn't installed in the production Linux
-    /// container, so usvg laid out zero glyphs and the rasterized
-    /// table came back as a grid with no text. This test reproduces
-    /// the path that breaks — rasterize an SVG with a `<text>`
-    /// element and count non-white pixels in the output. If the text
-    /// rendered, there will be many dark pixels; if it didn't, the
-    /// output is solid white and we fail loudly.
-    ///
-    /// The test passes only if SOME serif-family font is resolvable.
-    /// On a system with no fonts at all it would (correctly) fail.
-    #[test]
-    fn rasterizes_text_with_real_glyphs() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60" viewBox="0 0 200 60" font-family="Georgia, 'Liberation Serif', 'DejaVu Serif', serif" font-size="28">
-            <rect x="0" y="0" width="200" height="60" fill="white"/>
-            <text x="10" y="40" fill="black">Hello</text>
-        </svg>"#;
-        let png = svg_to_png(svg).expect("rasterize text");
-
-        // Decode the PNG back via tiny_skia (already in scope; saves us
-        // pulling the `png` crate in as a direct dep for one test).
-        let pixmap = tiny_skia::Pixmap::decode_png(&png).expect("decode png");
-        let data = pixmap.data();
-        let mut dark_pixels = 0usize;
-        // Pixmap data is RGBA, 4 bytes per pixel. A "dark" pixel is any
-        // whose red channel is meaningfully below 255 (white). 240
-        // leaves room for anti-aliasing on the glyph edges.
-        for px in data.chunks_exact(4) {
-            if px[0] < 240 {
-                dark_pixels += 1;
-            }
-        }
-
-        // A 5-letter word at 28pt covers hundreds of dark pixels in a
-        // 200×60 canvas. Anything under 50 means the text didn't draw.
-        assert!(
-            dark_pixels >= 50,
-            "text rasterization produced {dark_pixels} dark pixels; \
-             font fallback chain failed (no serif-family font resolvable). \
-             Check raster::fontdb() and your system's installed fonts."
-        );
-    }
-
-    #[test]
-    fn an_extended_canvas_page_is_rejected_before_allocating() {
-        // Real case: a user's daily log on reMarkable's extended canvas came
-        // back 1822x69862 = 127M px, a 509 MB pixmap. Allocating and
-        // rendering that killed the container mid-request, which reads as
-        // "Container suddenly disconnected" — a crash, not a timeout, so it
-        // earned no fetch strike and retried forever.
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1822" height="69862" viewBox="0 0 1822 69862"></svg>"#;
-        let err = svg_to_pixmap(svg).expect_err("a 127M px raster must be refused");
-        let msg = format!("{err}");
-        assert!(msg.contains("raster too large"), "got: {msg}");
-    }
-
-    #[test]
-    fn an_ordinary_page_still_rasterizes() {
-        // A standard reMarkable page (~2.6M px) must be unaffected.
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="0 0 1404 1872"></svg>"#;
-        let pixmap = svg_to_pixmap(svg).expect("a normal page must still render");
-        assert_eq!((pixmap.width(), pixmap.height()), (1404, 1872));
-    }
-}
+mod tests;

@@ -44,7 +44,9 @@ pub mod v6;
 
 pub use content_tags::{parse_content_tags, ContentTags, PageTag};
 pub use error::{Error, Result};
-pub use raster::{pixmap_rows, rgba_to_png, svg_to_pixmap_band};
+pub use raster::{
+    classify_raster_error, pixmap_rows, rgba_to_png, svg_to_pixmap_band, RasterErrorClass,
+};
 pub use reading::{
     classify, page_has_ink, page_kind, page_to_markdown, render_page_pixmap, render_page_png,
     ContentKind, PageKind,

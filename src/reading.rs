@@ -252,10 +252,12 @@ pub fn render_page_png(blocks: &[Block]) -> Result<Vec<u8>> {
         .map_err(|e| crate::error::Error::Convert(format!("png encode: {e}")))
 }
 
-/// Render a page (strokes + typed text) to the pixmap used by OCR helpers.
+/// Render a whole page (strokes + typed text) to the pixmap used by OCR helpers.
+/// Oversized pages scale to fit the raster cap, preserving the whole canvas;
+/// pages requiring a scale below 0.35 are refused.
 pub fn render_page_pixmap(blocks: &[Block]) -> Result<tiny_skia::Pixmap> {
     let svg = crate::render::to_svg(blocks, &crate::render::SvgOptions::default());
-    crate::raster::svg_to_pixmap(&svg)
+    crate::raster::svg_to_pixmap_fit(&svg)
 }
 
 // ─── Paragraph extraction ────────────────────────────────────────────
@@ -438,6 +440,17 @@ mod tests {
             raw_payload: Vec::new(),
             extra_data: Vec::new(),
         })
+    }
+
+    #[test]
+    fn render_page_pixmap_fits_an_extended_canvas() {
+        let blocks = vec![stroke_block(vec![(-700.0, 100.0), (700.0, 39500.0)])];
+        let svg = crate::render::to_svg(&blocks, &crate::render::SvgOptions::default());
+        assert!(crate::raster::svg_to_pixmap(&svg).is_err());
+        let page = render_page_pixmap(&blocks).expect("fit a roughly 64M px real stroke page");
+        assert!(page.width() < 1620 && page.height() < 39508);
+        assert!(page.width() as u64 * page.height() as u64 <= 32_000_000);
+        assert!(page.data().chunks_exact(4).any(|px| px[0] < 200));
     }
 
     #[test]
