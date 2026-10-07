@@ -130,10 +130,7 @@ impl SyncClient {
         Self::with_base_url(token, SYNC_HOST)
     }
 
-    pub fn with_base_url(
-        token: impl Into<String>,
-        base_url: impl Into<String>,
-    ) -> Result<Self> {
+    pub fn with_base_url(token: impl Into<String>, base_url: impl Into<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -246,7 +243,35 @@ impl SyncClient {
     /// `.metadata` blob inside it). Per-doc work is fanned out with a
     /// bounded concurrency so a 200-document library still completes in a
     /// few seconds without hammering the server.
+    ///
+    /// Strict: an entry whose metadata can't be decoded fails the whole list
+    /// with `Error::ListIncomplete`, same as a transport failure. Callers that
+    /// delete whatever is missing from the list (local sync) need this. Use
+    /// [`Self::list_documents_lenient`] to skip undecodable entries instead.
     pub async fn list_documents(&self) -> Result<Vec<DocumentInfo>> {
+        let outcome = self.list_documents_lenient().await?;
+        if outcome.skipped.is_empty() {
+            return Ok(outcome.documents);
+        }
+        Err(Error::ListIncomplete {
+            entries: outcome.documents.len() + outcome.skipped.len(),
+            resolved: outcome.documents.len(),
+            failed: outcome
+                .skipped
+                .into_iter()
+                .map(|s| (s.id, Error::InvalidResponse(s.reason)))
+                .collect(),
+        })
+    }
+
+    /// Like [`Self::list_documents`], but an entry whose `.docSchema` or
+    /// `.metadata` is unreadable (missing, malformed, undecodable) is skipped
+    /// and reported in [`ListOutcome::skipped`] instead of failing the whole
+    /// list. Transport failures (network, 429, 5xx, timeouts) still fail with
+    /// `Error::ListIncomplete`, so a list that returns `Ok` only lacks entries
+    /// named in `skipped`. Callers that reconcile deletions must treat skipped
+    /// ids as present-but-unknown, never as deleted.
+    pub async fn list_documents_lenient(&self) -> Result<ListOutcome> {
         let root = self.load_root().await?;
         // The root index is one fetch and already tells us the library size —
         // the walk that follows costs two sequential round-trips per entry at
@@ -259,7 +284,10 @@ impl SyncClient {
         let started = std::time::Instant::now();
         tracing::info!(entries = entry_count, "list: walking library");
         // ponytail: per-doc metadata caching keyed by entry hash (O(changed) instead of O(N)) is deliberately out of scope here.
-        let mut out = match walk_entries(root.entries, Policy::list_entry(), |entry| async move {
+        let ListOutcome {
+            documents: mut out,
+            skipped,
+        } = match walk_entries(root.entries, Policy::list_entry(), |entry| async move {
             self.fetch_document_info(&entry).await
         })
         .await
@@ -286,6 +314,7 @@ impl SyncClient {
         tracing::info!(
             entries = entry_count,
             resolved = out.len(),
+            skipped = skipped.len(),
             failed = 0,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "list: walk complete"
@@ -303,7 +332,10 @@ impl SyncClient {
                     .cmp(&b.visible_name.to_lowercase())
             }
         });
-        Ok(out)
+        Ok(ListOutcome {
+            documents: out,
+            skipped,
+        })
     }
 
     /// Download every v6 `.rm` page blob for a document, in index order.
@@ -365,19 +397,25 @@ impl SyncClient {
         let metadata_entry = doc_entries
             .iter()
             .find(|entry| entry.id.ends_with(".metadata"))
-            .ok_or_else(|| Error::InvalidResponse(format!("doc {doc_id} has no .metadata entry")))?;
+            .ok_or_else(|| {
+                Error::InvalidResponse(format!("doc {doc_id} has no .metadata entry"))
+            })?;
         let metadata = self
             .get_blob(&metadata_entry.hash, &metadata_entry.id)
             .await?;
-        let meta: DocMetaBlob = serde_json::from_slice(&metadata)
-            .map_err(|error| Error::InvalidResponse(format!("decode metadata for {doc_id}: {error}")))?;
+        let meta: DocMetaBlob = serde_json::from_slice(&metadata).map_err(|error| {
+            Error::InvalidResponse(format!("decode metadata for {doc_id}: {error}"))
+        })?;
 
         let pdf_entry = if doc_entries.iter().any(|entry| entry.id.ends_with(".epub")) {
             None
         } else {
             doc_entries.iter().find(|entry| entry.id.ends_with(".pdf"))
         };
-        let content = match doc_entries.iter().find(|entry| entry.id.ends_with(".content")) {
+        let content = match doc_entries
+            .iter()
+            .find(|entry| entry.id.ends_with(".content"))
+        {
             Some(entry) => content_fetch_result(
                 doc_id,
                 pdf_entry.is_some(),
@@ -394,7 +432,10 @@ impl SyncClient {
         let pdf = pdf_entry.map(|entry| {
             pdf_backing_from_entries(
                 entry,
-                content.as_deref().map(content_pdf_slots).unwrap_or_default(),
+                content
+                    .as_deref()
+                    .map(content_pdf_slots)
+                    .unwrap_or_default(),
                 &doc_entries,
             )
         });
@@ -562,7 +603,10 @@ impl SyncClient {
             file_type,
             // Device stores lastModified as a stringified epoch-ms; parse to
             // i64, degrading absent/non-numeric values to None.
-            last_modified: meta.last_modified.as_deref().and_then(|s| s.parse::<i64>().ok()),
+            last_modified: meta
+                .last_modified
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok()),
             content_hash,
             // The root index entry's hash for this doc — already in hand
             // (we used it above to fetch the doc's `.docSchema`). This is the
@@ -903,7 +947,10 @@ impl SyncClient {
         name: &str,
         parent: Option<&str>,
     ) -> Result<CreateFolderResult> {
-        let documents = self.list_documents().await?;
+        // Lenient: one undecodable entry elsewhere in the library must not
+        // block folder creation. An unreadable entry can't be matched by
+        // name anyway.
+        let documents = self.list_documents_lenient().await?.documents;
         if let Some(uuid) = matching_folder_id(&documents, name, parent) {
             return Ok(CreateFolderResult {
                 uuid: uuid.to_string(),
@@ -988,16 +1035,43 @@ impl DocumentInfo {
     }
 }
 
+/// Result of [`SyncClient::list_documents_lenient`]: every entry that
+/// resolved, plus the entries skipped because their metadata was unreadable.
+#[derive(Debug)]
+pub struct ListOutcome {
+    pub documents: Vec<DocumentInfo>,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// A root-index entry left out of a list because its `.docSchema` or
+/// `.metadata` could not be read or decoded. Not a deletion: the entry is
+/// still in the cloud, we just can't tell what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedEntry {
+    pub id: String,
+    pub reason: String,
+}
+
+/// A per-entry failure that is a property of the stored data, not of the
+/// transport: a malformed `.docSchema`, a missing or undecodable `.metadata`.
+/// Retrying won't fix it, so the walk skips the entry instead of failing.
+/// Everything else (network, HTTP status, rate limits) is transport.
+fn is_undecodable_entry(error: &Error) -> bool {
+    matches!(error, Error::InvalidResponse(_) | Error::Json(_))
+}
+
 /// Fan `fetch` over `entries` at FETCH_CONCURRENCY with per-entry retry
-/// (`policy`). All-or-nothing: if any entry still fails after its retries the
-/// whole walk fails with `Error::ListIncomplete` — a partial list is never
-/// returned, because downstream treats the list as the complete truth and
-/// soft-deletes whatever is missing.
+/// (`policy`). An entry whose data is undecodable ([`is_undecodable_entry`])
+/// is skipped and reported. Any other failure after retries fails the whole
+/// walk with `Error::ListIncomplete`, because downstream treats the list as
+/// the complete truth and soft-deletes whatever is missing: a transport gap
+/// must never look like a deletion. A walk where every entry was skipped also
+/// fails, since that points at a systemic problem rather than one bad doc.
 async fn walk_entries<F, Fut>(
     entries: Vec<IndexEntry>,
     policy: Policy,
     fetch: F,
-) -> Result<Vec<DocumentInfo>>
+) -> Result<ListOutcome>
 where
     F: Fn(IndexEntry) -> Fut,
     Fut: Future<Output = Result<DocumentInfo>>,
@@ -1017,17 +1091,38 @@ where
         .await;
 
     let mut resolved = Vec::with_capacity(entries_len);
+    let mut skipped = Vec::new();
     let mut failed = Vec::new();
     for (id, result) in results {
         match result {
             Ok(info) => resolved.push(info),
+            Err(error) if is_undecodable_entry(&error) => skipped.push((id, error)),
             Err(error) => failed.push((id, error)),
         }
     }
+    if resolved.is_empty() && !skipped.is_empty() {
+        // Nothing decoded at all: don't hand back an empty "complete" list.
+        failed.append(&mut skipped);
+    }
     if failed.is_empty() {
-        return Ok(resolved);
+        skipped.sort_by(|a, b| a.0.cmp(&b.0));
+        let skipped = skipped
+            .into_iter()
+            .map(|(id, error)| {
+                let reason = error.to_string();
+                tracing::warn!(doc = %id, reason = %reason, "rr list: skipped {id}: {reason}");
+                SkippedEntry { id, reason }
+            })
+            .collect();
+        return Ok(ListOutcome {
+            documents: resolved,
+            skipped,
+        });
     }
 
+    // Failing anyway: report skipped entries alongside the transport failures
+    // so resolved + failed == entries.
+    failed.append(&mut skipped);
     failed.sort_by(|a, b| a.0.cmp(&b.0));
     for (id, error) in &failed {
         tracing::warn!(doc = %id, error = %error, "list: entry failed after retries");
@@ -1674,7 +1769,9 @@ mod tests {
         })
         .await;
 
-        assert_eq!(result.unwrap().len(), 4);
+        let outcome = result.unwrap();
+        assert_eq!(outcome.documents.len(), 4);
+        assert!(outcome.skipped.is_empty());
         assert_eq!(attempt_count(&attempts, "b"), 3);
         for id in ["a", "c", "d"] {
             assert_eq!(attempt_count(&attempts, id), 1);
@@ -1726,7 +1823,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walk_entries_does_not_retry_non_retryable() {
+    async fn walk_entries_skips_undecodable_metadata_without_retry() {
         let attempts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
         let fetch_attempts = Arc::clone(&attempts);
         let result = walk_entries(walk_test_entries(), walk_test_policy(), move |entry| {
@@ -1737,7 +1834,12 @@ mod tests {
                     *counts.entry(entry.id.clone()).or_default() += 1;
                 }
                 if entry.id == "b" {
-                    Err(Error::InvalidResponse("no .metadata".into()))
+                    // The real prod shape: serde fails on the metadata blob.
+                    let decode =
+                        serde_json::from_slice::<DocMetaBlob>(b"\x00not json").unwrap_err();
+                    Err(Error::InvalidResponse(format!(
+                        "decode metadata for b: {decode}"
+                    )))
                 } else {
                     Ok(walk_test_document(&entry))
                 }
@@ -1745,8 +1847,102 @@ mod tests {
         })
         .await;
 
-        assert!(matches!(result, Err(Error::ListIncomplete { .. })));
+        let outcome = result.expect("one undecodable entry must not fail the list");
+        let mut ids: Vec<_> = outcome.documents.iter().map(|d| d.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "c", "d"]);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].id, "b");
+        assert!(outcome.skipped[0].reason.contains("decode metadata for b"));
         assert_eq!(attempt_count(&attempts, "b"), 1);
+    }
+
+    #[tokio::test]
+    async fn walk_entries_skips_missing_metadata_and_bad_json() {
+        let result = walk_entries(
+            walk_test_entries(),
+            walk_test_policy(),
+            |entry| async move {
+                match entry.id.as_str() {
+                    "a" => Err(Error::InvalidResponse(
+                        "doc a has no .metadata entry".into(),
+                    )),
+                    "c" => Err(Error::Json(
+                        serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+                    )),
+                    _ => Ok(walk_test_document(&entry)),
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome_ids(&result.documents), ["b", "d"]);
+        let skipped: Vec<_> = result.skipped.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(skipped, ["a", "c"]);
+    }
+
+    #[tokio::test]
+    async fn walk_entries_transport_error_still_fails_even_with_skips() {
+        let result = walk_entries(
+            walk_test_entries(),
+            walk_test_policy(),
+            |entry| async move {
+                match entry.id.as_str() {
+                    "a" => Err(Error::InvalidResponse("decode metadata for a".into())),
+                    "c" => Err(Error::Api {
+                        status: 503,
+                        body: "unavailable".into(),
+                    }),
+                    _ => Ok(walk_test_document(&entry)),
+                }
+            },
+        )
+        .await;
+
+        match result {
+            Err(Error::ListIncomplete {
+                entries,
+                resolved,
+                failed,
+            }) => {
+                assert_eq!(entries, 4);
+                assert_eq!(resolved, 2);
+                let ids: Vec<_> = failed.iter().map(|(id, _)| id.as_str()).collect();
+                assert_eq!(ids, ["a", "c"]);
+            }
+            other => panic!("expected ListIncomplete, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn walk_entries_fails_when_every_entry_is_undecodable() {
+        let result = walk_entries(
+            walk_test_entries(),
+            walk_test_policy(),
+            |entry| async move {
+                Err::<DocumentInfo, _>(Error::InvalidResponse(format!(
+                    "decode metadata for {}",
+                    entry.id
+                )))
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(Error::ListIncomplete {
+                entries: 4,
+                resolved: 0,
+                ..
+            })
+        ));
+    }
+
+    fn outcome_ids(documents: &[DocumentInfo]) -> Vec<&str> {
+        let mut ids: Vec<_> = documents.iter().map(|d| d.id.as_str()).collect();
+        ids.sort();
+        ids
     }
 
     #[test]
@@ -2120,14 +2316,19 @@ mod tests {
         // Some(i64); absent or non-numeric → None (never fails the decode).
         let parse = |json: &str| -> Option<i64> {
             let m: DocMetaBlob = serde_json::from_str(json).unwrap();
-            m.last_modified.as_deref().and_then(|s| s.parse::<i64>().ok())
+            m.last_modified
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
         };
         assert_eq!(
             parse(r#"{"visibleName":"n","lastModified":"1720598400000"}"#),
             Some(1_720_598_400_000)
         );
         assert_eq!(parse(r#"{"visibleName":"n"}"#), None);
-        assert_eq!(parse(r#"{"visibleName":"n","lastModified":"not-a-number"}"#), None);
+        assert_eq!(
+            parse(r#"{"visibleName":"n","lastModified":"not-a-number"}"#),
+            None
+        );
     }
 
     #[test]
@@ -2144,10 +2345,7 @@ mod tests {
         assert_eq!(file_type_from_components(&epub), "epub");
 
         // A real PDF carries only a .pdf, no .epub.
-        let pdf = vec![
-            entry(&format!("{D}.pdf")),
-            entry(&format!("{D}.content")),
-        ];
+        let pdf = vec![entry(&format!("{D}.pdf")), entry(&format!("{D}.content"))];
         assert_eq!(file_type_from_components(&pdf), "pdf");
 
         let epub_only = vec![entry(&format!("{D}.epub"))];
