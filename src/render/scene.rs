@@ -67,6 +67,10 @@ pub struct SceneGraph<'a> {
     /// groups, which is how multi-line handwritten annotations end up
     /// vertically spread on the page.
     parents: HashMap<CrdtId, CrdtId>,
+    /// Bottom of the typed-text layout (the BOTTOM sentinel's Y) when the
+    /// page has visible typed text. Lets a page viewport grow to show
+    /// text that runs past the nominal page height.
+    text_bottom: Option<f32>,
 }
 
 impl<'a> SceneGraph<'a> {
@@ -92,8 +96,12 @@ impl<'a> SceneGraph<'a> {
             }
         }
 
+        let mut text_bottom = None;
         if let Some(rt) = latest_root_text(blocks) {
             let (text_anchors, top, bottom) = anchor_positions_from_text(rt);
+            if has_visible_text(rt) {
+                text_bottom = Some(bottom);
+            }
             anchor_pos.extend(text_anchors);
             anchor_pos.insert(ANCHOR_TOP_OF_PAGE, top);
             anchor_pos.insert(ANCHOR_BOTTOM_OF_PAGE, bottom);
@@ -108,7 +116,14 @@ impl<'a> SceneGraph<'a> {
             groups,
             anchor_pos,
             parents,
+            text_bottom,
         }
+    }
+
+    /// Y (scene units) where the typed-text layout ends, if the page has
+    /// any visible typed text.
+    pub fn text_bottom(&self) -> Option<f32> {
+        self.text_bottom
     }
 
     /// `(translate_x, translate_y)` to apply to every point of any
@@ -168,7 +183,7 @@ impl<'a> SceneGraph<'a> {
 /// what align "We have to" and "to" — written above the title — onto
 /// the same slanted line). rmscene's published numbers (150/70/35)
 /// were close but slightly compressed for Paper Pro firmware.
-fn line_height_for(style: ParagraphStyle) -> f32 {
+pub(crate) fn line_height_for(style: ParagraphStyle) -> f32 {
     // Measured against rM web's controlled test notebook with 9 empty
     // paragraphs between TOP_SENTINEL (Y≈140) and BOTTOM_SENTINEL
     // (Y≈884). With paragraph 0 = Heading (advance 120) and 9 Plain
@@ -178,6 +193,12 @@ fn line_height_for(style: ParagraphStyle) -> f32 {
     // Plain at 53 reproduces the BOTTOM_SENTINEL position rM uses
     // for the controlled test doc. Heading/Bold/Bullet kept at
     // proportional values; will refine on more test docs.
+    //
+    // Re-validated 2026-10-08 against a pushed 54-item list with 20
+    // hand-drawn marks (two `##` groups, eleven `###` sections): with
+    // Plain 53 / Bold 75 / Heading 120, every mark sits 10 ± 5 units
+    // above its line's anchor. render::text now lays the visible text
+    // out with these same heights (see its alignment tests).
     match style {
         ParagraphStyle::Heading => 120.0,
         ParagraphStyle::Bold => 75.0,
@@ -287,7 +308,7 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
     // Each paragraph contributes `line_height × wrap_lines` to ypos.
     // Empty paragraphs (n_chars=0 or 1 for trailing \n) count as 1
     // line. Long paragraphs wrap and contribute more.
-    let width = if rt.width > 0.0 { rt.width } else { 740.0 };
+    let width = layout_width(rt);
     let mut paragraph_y: Vec<f32> = Vec::with_capacity(paragraphs.len());
     for &(style, n_chars) in &paragraphs {
         paragraph_y.push(ypos);
@@ -304,6 +325,24 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
     (map, top, bottom)
 }
 
+fn has_visible_text(rt: &RootTextBlock) -> bool {
+    rt.items.iter().any(|it| {
+        it.deleted_length == 0
+            && matches!(&it.value, TextItemValue::Run(s) if !s.trim().is_empty())
+    })
+}
+
+/// Typed-text frame width used for wrap estimates. Shared with
+/// [`super::text`] so the visible text and the stroke anchors wrap the
+/// same paragraphs onto the same number of lines.
+pub(crate) fn layout_width(rt: &RootTextBlock) -> f32 {
+    if rt.width > 0.0 {
+        rt.width
+    } else {
+        740.0
+    }
+}
+
 /// Approximate number of visual (wrapped) lines for a paragraph of
 /// `n_chars` characters at the given typed-text width. Per-style char
 /// widths are eyeballed from rM web's renderer; perfect kerning would
@@ -311,7 +350,7 @@ fn anchor_positions_from_text(rt: &RootTextBlock) -> (HashMap<CrdtId, f32>, f32,
 /// we care about and the rounding margin absorbs minor inaccuracy.
 // `div_ceil` would change the overflow behavior for extreme `usize` inputs.
 #[allow(clippy::manual_div_ceil)]
-fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize {
+pub(crate) fn visual_lines_for(style: ParagraphStyle, n_chars: usize, width: f32) -> usize {
     if n_chars == 0 {
         return 1;
     }
