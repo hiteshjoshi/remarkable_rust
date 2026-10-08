@@ -265,10 +265,11 @@ impl SyncClient {
     }
 
     /// Like [`Self::list_documents`], but an entry whose `.docSchema` or
-    /// `.metadata` is unreadable (missing, malformed, undecodable) is skipped
+    /// `.metadata` is unreadable (missing, 404, malformed, undecodable) is skipped
     /// and reported in [`ListOutcome::skipped`] instead of failing the whole
-    /// list. Transport failures (network, 429, 5xx, timeouts) still fail with
-    /// `Error::ListIncomplete`, so a list that returns `Ok` only lacks entries
+    /// list. Transport failures (network, 401/403, 429, 5xx, timeouts) still
+    /// fail with `Error::ListIncomplete`, and a 404 on the root pointer or root
+    /// index fails outright, so a list that returns `Ok` only lacks entries
     /// named in `skipped`. Callers that reconcile deletions must treat skipped
     /// ids as present-but-unknown, never as deleted.
     pub async fn list_documents_lenient(&self) -> Result<ListOutcome> {
@@ -1053,11 +1054,18 @@ pub struct SkippedEntry {
 }
 
 /// A per-entry failure that is a property of the stored data, not of the
-/// transport: a malformed `.docSchema`, a missing or undecodable `.metadata`.
-/// Retrying won't fix it, so the walk skips the entry instead of failing.
-/// Everything else (network, HTTP status, rate limits) is transport.
+/// transport: a malformed `.docSchema`, a missing or undecodable `.metadata`,
+/// or a 404 on one of the entry's own blobs (a dangling root-index entry whose
+/// content was never uploaded or was garbage-collected). Retrying won't fix
+/// it, so the walk skips the entry instead of failing. Everything else
+/// (network, 401/403, 429, 5xx) is transport. Only per-entry fetches reach
+/// this predicate: a 404 on the root pointer or root index happens in
+/// `load_root`, before the walk, and stays fatal.
 fn is_undecodable_entry(error: &Error) -> bool {
-    matches!(error, Error::InvalidResponse(_) | Error::Json(_))
+    matches!(
+        error,
+        Error::InvalidResponse(_) | Error::Json(_) | Error::Api { status: 404, .. }
+    )
 }
 
 /// Fan `fetch` over `entries` at FETCH_CONCURRENCY with per-entry retry
@@ -1937,6 +1945,244 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn walk_entries_skips_entry_blob_404_without_retry() {
+        let attempts = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+        let fetch_attempts = Arc::clone(&attempts);
+        let result = walk_entries(walk_test_entries(), walk_test_policy(), move |entry| {
+            let attempts = Arc::clone(&fetch_attempts);
+            async move {
+                {
+                    let mut counts = attempts.lock().unwrap();
+                    *counts.entry(entry.id.clone()).or_default() += 1;
+                }
+                if entry.id == "b" {
+                    Err(Error::Api {
+                        status: 404,
+                        body: r#"{"message":"file not found"}"#.into(),
+                    })
+                } else {
+                    Ok(walk_test_document(&entry))
+                }
+            }
+        })
+        .await;
+
+        let outcome = result.expect("a dangling entry must not fail the list");
+        assert_eq!(outcome_ids(&outcome.documents), ["a", "c", "d"]);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].id, "b");
+        assert!(outcome.skipped[0].reason.contains("404"));
+        assert_eq!(attempt_count(&attempts, "b"), 1);
+    }
+
+    #[tokio::test]
+    async fn walk_entries_auth_errors_stay_fatal() {
+        for status in [401u16, 403] {
+            let result = walk_entries(
+                walk_test_entries(),
+                walk_test_policy(),
+                move |entry| async move {
+                    if entry.id == "c" {
+                        Err(Error::Api {
+                            status,
+                            body: "nope".into(),
+                        })
+                    } else {
+                        Ok(walk_test_document(&entry))
+                    }
+                },
+            )
+            .await;
+            assert!(
+                matches!(result, Err(Error::ListIncomplete { resolved: 3, .. })),
+                "HTTP {status} must fail the list"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn walk_entries_fails_when_every_entry_is_404() {
+        let result = walk_entries(
+            walk_test_entries(),
+            walk_test_policy(),
+            |_entry| async move {
+                Err::<DocumentInfo, _>(Error::Api {
+                    status: 404,
+                    body: "file not found".into(),
+                })
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(Error::ListIncomplete {
+                entries: 4,
+                resolved: 0,
+                ..
+            })
+        ));
+    }
+
+    /// Minimal blocking HTTP/1.1 server standing in for the sync host:
+    /// `/sync/v3/root` and `/sync/v3/files/<hash>` are answered from `routes`
+    /// (path -> (status, body)); anything unrouted is a 404.
+    fn mock_sync_server(routes: HashMap<String, (u16, String)>) -> String {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let routes = routes.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if line == "\r\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let path = request_line.split_whitespace().nth(1).unwrap_or("");
+                    let (status, body) = routes
+                        .get(path)
+                        .cloned()
+                        .unwrap_or((404, r#"{"message":"file not found"}"#.into()));
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A three-document library: root index -> per-doc `.docSchema` ->
+    /// `.metadata`. `dangling` names a doc listed in the root index whose
+    /// `.docSchema` blob is not served (404), the prod failure shape.
+    fn mock_library(dangling: Option<&str>) -> HashMap<String, (u16, String)> {
+        let docs = ["doc-a", "doc-b", "doc-c"];
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/sync/v3/root".to_string(),
+            (200, r#"{"hash":"roothash","generation":7}"#.to_string()),
+        );
+        let mut root = String::from("3\n");
+        for doc in docs {
+            root.push_str(&format!("idx-{doc}:80000000:{doc}:2:0\n"));
+            if Some(doc) == dangling {
+                continue;
+            }
+            routes.insert(
+                format!("/sync/v3/files/idx-{doc}"),
+                (
+                    200,
+                    format!("3\nmeta-{doc}:0:{doc}.metadata:0:1\nc-{doc}:0:{doc}.content:0:1\n"),
+                ),
+            );
+            routes.insert(
+                format!("/sync/v3/files/meta-{doc}"),
+                (
+                    200,
+                    format!(r#"{{"visibleName":"{doc}","type":"DocumentType"}}"#),
+                ),
+            );
+        }
+        routes.insert("/sync/v3/files/roothash".to_string(), (200, root));
+        routes
+    }
+
+    #[tokio::test]
+    async fn list_lenient_skips_entry_whose_blob_404s() {
+        let base = mock_sync_server(mock_library(Some("doc-b")));
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        let outcome = client.list_documents_lenient().await.unwrap();
+        assert_eq!(outcome_ids(&outcome.documents), ["doc-a", "doc-c"]);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].id, "doc-b");
+        assert!(outcome.skipped[0].reason.contains("HTTP 404"));
+
+        // Strict listing still refuses to hand back a partial library.
+        assert!(matches!(
+            client.list_documents().await,
+            Err(Error::ListIncomplete {
+                entries: 3,
+                resolved: 2,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_lenient_skips_entry_whose_metadata_404s() {
+        let mut routes = mock_library(None);
+        routes.remove("/sync/v3/files/meta-doc-c");
+        let base = mock_sync_server(routes);
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        let outcome = client.list_documents_lenient().await.unwrap();
+        assert_eq!(outcome_ids(&outcome.documents), ["doc-a", "doc-b"]);
+        assert_eq!(outcome.skipped[0].id, "doc-c");
+    }
+
+    #[tokio::test]
+    async fn list_lenient_fails_when_root_index_404s() {
+        let mut routes = mock_library(None);
+        routes.remove("/sync/v3/files/roothash");
+        let base = mock_sync_server(routes);
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        let error = client.list_documents_lenient().await.unwrap_err();
+        assert!(
+            matches!(error, Error::Api { status: 404, .. }),
+            "root 404 must be fatal, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_lenient_fails_when_root_pointer_404s() {
+        let mut routes = mock_library(None);
+        routes.remove("/sync/v3/root");
+        let base = mock_sync_server(routes);
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        assert!(matches!(
+            client.list_documents_lenient().await,
+            Err(Error::Api { status: 404, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_lenient_entry_5xx_still_fails() {
+        let mut routes = mock_library(None);
+        routes.insert(
+            "/sync/v3/files/idx-doc-b".to_string(),
+            (502, "bad gateway".to_string()),
+        );
+        let base = mock_sync_server(routes);
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        match client.list_documents_lenient().await {
+            Err(Error::ListIncomplete {
+                entries,
+                resolved,
+                failed,
+            }) => {
+                assert_eq!((entries, resolved), (3, 2));
+                assert_eq!(failed[0].0, "doc-b");
+                assert!(matches!(failed[0].1, Error::Api { status: 502, .. }));
+            }
+            other => panic!("expected ListIncomplete, got {other:?}"),
+        }
     }
 
     fn outcome_ids(documents: &[DocumentInfo]) -> Vec<&str> {
