@@ -134,7 +134,7 @@ impl<'a> LayoutPlan<'a> {
     pub fn new(blocks: &'a [Block], opts: SvgOptions) -> Self {
         let scene = SceneGraph::from_blocks(blocks);
         let live = live_line_items(blocks);
-        let viewport = compute_viewport(blocks, &opts);
+        let viewport = compute_viewport(blocks, &opts, scene.text_bottom());
         Self {
             blocks,
             scene,
@@ -159,7 +159,11 @@ impl<'a> LayoutPlan<'a> {
 
 /// Compute the viewBox in scene-unit coords given the chosen viewport
 /// mode. Split out so [`LayoutPlan`] can call it without emission.
-fn compute_viewport(blocks: &[Block], opts: &SvgOptions) -> (f32, f32, f32, f32) {
+fn compute_viewport(
+    blocks: &[Block],
+    opts: &SvgOptions,
+    text_bottom: Option<f32>,
+) -> (f32, f32, f32, f32) {
     match opts.viewport {
         Viewport::Page { width, height } => {
             // The .rm format uses x-centered coords (x ∈ [-W/2, +W/2])
@@ -179,6 +183,12 @@ fn compute_viewport(blocks: &[Block], opts: &SvgOptions) -> (f32, f32, f32, f32)
                 y_min = y_min.min(bb.y_min - 8.0);
                 x_max = x_max.max(bb.x_max + 8.0);
                 y_max = y_max.max(bb.y_max + 8.0);
+            }
+            // Typed text can run past the nominal page height (a long
+            // unpaginated push). Grow the page to the end of the text
+            // layout so the bottom lines aren't clipped off the render.
+            if let Some(bottom) = text_bottom {
+                y_max = y_max.max(bottom + 24.0);
             }
             (x_min, y_min, x_max - x_min, y_max - y_min)
         }
