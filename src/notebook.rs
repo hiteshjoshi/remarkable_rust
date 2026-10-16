@@ -373,13 +373,19 @@ pub struct BundleOptions {
     /// frame geometry. Default: Paper Pro.
     pub device: Device,
     kind: BundleKind,
+    /// Raw PDF bytes for [`BundleOptions::pdf`] bundles; `None` otherwise.
+    pdf: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BundleKind {
     Document,
     Folder,
+    Pdf,
 }
+
+/// Magic prefix every PDF file starts with.
+pub const PDF_MAGIC: &[u8] = b"%PDF-";
 
 impl BundleOptions {
     pub fn new(visible_name: impl Into<String>, pages: Vec<PageInput>) -> Self {
@@ -392,6 +398,7 @@ impl BundleOptions {
             parent: String::new(),
             device: Device::default(),
             kind: BundleKind::Document,
+            pdf: None,
         }
     }
 
@@ -400,6 +407,17 @@ impl BundleOptions {
     pub fn folder(visible_name: impl Into<String>) -> Self {
         let mut opts = Self::new(visible_name, Vec::new());
         opts.kind = BundleKind::Folder;
+        opts
+    }
+
+    /// Build a PDF document bundle: `.metadata` + `.content`
+    /// (`fileType: "pdf"`) + the `<doc>.pdf` blob. No pages and no
+    /// `.pagedata`: like rmapi's sync15 uploader, we let the device lay out
+    /// pages and write `cPages` back the first time the PDF is opened.
+    pub fn pdf(visible_name: impl Into<String>, pdf_bytes: Vec<u8>) -> Self {
+        let mut opts = Self::new(visible_name, Vec::new());
+        opts.kind = BundleKind::Pdf;
+        opts.pdf = Some(pdf_bytes);
         opts
     }
 
@@ -429,6 +447,8 @@ pub struct Bundle {
     pub pagedata: String,
     /// One entry per page in document order.
     pub pages: Vec<BundlePage>,
+    /// `<doc>.pdf` bytes for PDF bundles; `None` for notebooks/folders.
+    pub pdf: Option<Vec<u8>>,
 }
 
 pub struct BundlePage {
@@ -456,6 +476,9 @@ impl Bundle {
             return Err(crate::Error::Config(
                 "folder bundles cannot contain pages".into(),
             ));
+        }
+        if opts.kind == BundleKind::Pdf {
+            return Self::build_pdf(opts);
         }
         let now_ms = Utc::now().timestamp_millis().to_string();
 
@@ -547,7 +570,7 @@ impl Bundle {
 
         let metadata = DocMetadata {
             type_field: match opts.kind {
-                BundleKind::Document => "DocumentType",
+                BundleKind::Document | BundleKind::Pdf => "DocumentType",
                 BundleKind::Folder => "CollectionType",
             }
             .into(),
@@ -575,6 +598,7 @@ impl Bundle {
 
         let content_json = match opts.kind {
             BundleKind::Folder => "{}".into(),
+            BundleKind::Pdf => unreachable!("pdf bundles return early"),
             BundleKind::Document => serde_json::to_string_pretty(&DocContent {
                 cover_page_number: -1,
                 // Page geometry comes from the chosen device model.
@@ -631,9 +655,66 @@ impl Bundle {
             content_json,
             pagedata: match opts.kind {
                 BundleKind::Document => pagedata_lines.join("\n") + "\n",
-                BundleKind::Folder => String::new(),
+                BundleKind::Folder | BundleKind::Pdf => String::new(),
             },
             pages: bundle_pages,
+            pdf: None,
+        })
+    }
+
+    fn build_pdf(opts: &BundleOptions) -> Result<Self> {
+        let bytes = opts
+            .pdf
+            .as_ref()
+            .ok_or_else(|| crate::Error::Config("pdf bundle without pdf bytes".into()))?;
+        if !bytes.starts_with(PDF_MAGIC) {
+            return Err(crate::Error::Config(
+                "pdf bundle bytes do not start with %PDF-".into(),
+            ));
+        }
+        let now_ms = Utc::now().timestamp_millis().to_string();
+        let metadata = DocMetadata {
+            type_field: "DocumentType".into(),
+            visible_name: opts.visible_name.clone(),
+            parent: opts.parent.clone(),
+            deleted: false,
+            metadatamodified: false,
+            modified: false,
+            pinned: false,
+            synced: false,
+            version: 1,
+            last_modified: now_ms.clone(),
+            last_opened: now_ms,
+            last_opened_page: 0,
+        };
+        let content = PdfContent {
+            cover_page_number: 0,
+            document_metadata: serde_json::Map::new(),
+            dummy_document: false,
+            extra_metadata: serde_json::Map::new(),
+            file_type: "pdf".into(),
+            font_name: String::new(),
+            last_opened_page: 0,
+            line_height: -1,
+            margins: 125,
+            orientation: "portrait".into(),
+            // Counting pages needs a PDF parser (object streams hide
+            // `/Type /Page`); 0 + empty `pages` is what rmapi uploads, and
+            // the device fills both in on first open.
+            page_count: 0,
+            pages: Vec::new(),
+            size_in_bytes: bytes.len().to_string(),
+            text_alignment: "justify".into(),
+            text_scale: 1,
+            zoom_mode: "bestFit".into(),
+        };
+        Ok(Bundle {
+            doc_uuid: opts.doc_uuid,
+            metadata_json: serde_json::to_string_pretty(&metadata)?,
+            content_json: serde_json::to_string_pretty(&content)?,
+            pagedata: String::new(),
+            pages: Vec::new(),
+            pdf: Some(bytes.clone()),
         })
     }
 
@@ -659,6 +740,13 @@ impl Bundle {
             path: pagedata_path.clone(),
             source,
         })?;
+        if let Some(pdf) = &self.pdf {
+            let pdf_path = parent_dir.join(format!("{doc_str}.pdf"));
+            std::fs::write(&pdf_path, pdf).map_err(|source| crate::Error::Io {
+                path: pdf_path.clone(),
+                source,
+            })?;
+        }
         std::fs::create_dir_all(&pages_dir).map_err(|source| crate::Error::Io {
             path: pages_dir.clone(),
             source,
@@ -831,6 +919,43 @@ struct DocContent {
     c_pages: CPages,
 }
 
+/// `.content` for an uploaded PDF before the device has opened it. Mirrors
+/// what rmapi's sync15 uploader writes (proven against real tablets) plus
+/// current firmware's `coverPageNumber`/`documentMetadata` keys; the device
+/// rewrites it with `cPages` and the real `pageCount` on first open.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct PdfContent {
+    #[serde(rename = "coverPageNumber")]
+    cover_page_number: i32,
+    #[serde(rename = "documentMetadata")]
+    document_metadata: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "dummyDocument")]
+    dummy_document: bool,
+    #[serde(rename = "extraMetadata")]
+    extra_metadata: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "fileType")]
+    file_type: String,
+    #[serde(rename = "fontName")]
+    font_name: String,
+    #[serde(rename = "lastOpenedPage")]
+    last_opened_page: i32,
+    #[serde(rename = "lineHeight")]
+    line_height: i32,
+    margins: i32,
+    orientation: String,
+    #[serde(rename = "pageCount")]
+    page_count: i32,
+    pages: Vec<String>,
+    #[serde(rename = "sizeInBytes")]
+    size_in_bytes: String,
+    #[serde(rename = "textAlignment")]
+    text_alignment: String,
+    #[serde(rename = "textScale")]
+    text_scale: i32,
+    #[serde(rename = "zoomMode")]
+    zoom_mode: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct ContentTagEntry {
     name: String,
@@ -987,6 +1112,57 @@ mod tests {
             crate::Error::TooManyPages { pages: 651, limit: 650 }
         ));
         assert_eq!(err.to_string(), "document has too many pages: 651 (limit 650)");
+    }
+
+    pub(crate) const TINY_PDF: &[u8] =
+        b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n%%EOF\n";
+
+    #[test]
+    fn pdf_bundle_has_pdf_content_and_no_pages() {
+        let opts = BundleOptions::pdf("Paper", TINY_PDF.to_vec()).with_parent("folder-1");
+        let bundle = Bundle::build(&opts).unwrap();
+        assert_eq!(bundle.doc_uuid, opts.doc_uuid);
+        assert!(bundle.pages.is_empty());
+        assert!(bundle.pagedata.is_empty());
+        assert_eq!(bundle.pdf.as_deref(), Some(TINY_PDF));
+
+        let meta: serde_json::Value = serde_json::from_str(&bundle.metadata_json).unwrap();
+        assert_eq!(meta["type"], "DocumentType");
+        assert_eq!(meta["visibleName"], "Paper");
+        assert_eq!(meta["parent"], "folder-1");
+        assert_eq!(meta["deleted"], false);
+
+        let content: serde_json::Value = serde_json::from_str(&bundle.content_json).unwrap();
+        assert_eq!(content["fileType"], "pdf");
+        assert_eq!(content["pageCount"], 0);
+        assert_eq!(content["pages"], serde_json::json!([]));
+        assert_eq!(content["sizeInBytes"], TINY_PDF.len().to_string());
+        assert!(content.get("cPages").is_none());
+        assert!(content.get("tags").is_none());
+    }
+
+    #[test]
+    fn pdf_bundle_rejects_non_pdf_bytes() {
+        let opts = BundleOptions::pdf("Nope", b"<html>".to_vec());
+        assert!(Bundle::build(&opts).is_err());
+    }
+
+    #[test]
+    fn notebook_bundle_has_no_pdf() {
+        let opts = BundleOptions::new("Test", vec![PageInput::from_markdown("x")]);
+        assert!(Bundle::build(&opts).unwrap().pdf.is_none());
+        assert!(Bundle::build(&BundleOptions::folder("F")).unwrap().pdf.is_none());
+    }
+
+    #[test]
+    fn pdf_bundle_write_to_emits_pdf_file() {
+        let dir = std::env::temp_dir().join(format!("rr-pdf-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = Bundle::build(&BundleOptions::pdf("Paper", TINY_PDF.to_vec())).unwrap();
+        bundle.write_to(&dir).unwrap();
+        let pdf = std::fs::read(dir.join(format!("{}.pdf", bundle.doc_uuid))).unwrap();
+        assert_eq!(pdf, TINY_PDF);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

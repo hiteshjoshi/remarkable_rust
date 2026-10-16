@@ -1533,6 +1533,12 @@ fn bundle_files(bundle: &Bundle) -> Vec<CloudFile> {
             bytes: bundle.pagedata.clone().into_bytes(),
         });
     }
+    if let Some(pdf) = &bundle.pdf {
+        out.push(CloudFile {
+            cloud_name: format!("{doc}.pdf"),
+            bytes: pdf.clone(),
+        });
+    }
     for page in &bundle.pages {
         let pid = page.uuid.to_string();
         out.push(CloudFile {
@@ -2508,6 +2514,29 @@ mod tests {
                 ("p-three".to_string(), Some(2)),
             ]
         );
+    }
+
+    #[test]
+    fn pdf_bundle_files_are_metadata_content_and_pdf_blob() {
+        let pdf = b"%PDF-1.7\n%%EOF\n".to_vec();
+        let bundle = Bundle::build(&crate::notebook::BundleOptions::pdf("P", pdf.clone())).unwrap();
+        let doc = bundle.doc_uuid.to_string();
+        let files = bundle_files(&bundle);
+        let names: Vec<&str> = files.iter().map(|f| f.cloud_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                format!("{doc}.metadata"),
+                format!("{doc}.content"),
+                format!("{doc}.pdf"),
+            ]
+        );
+        assert_eq!(files[2].bytes, pdf);
+        // Our own reader classifies the uploaded components as a real PDF
+        // and finds no page slots until the device writes cPages.
+        let entries: Vec<IndexEntry> = names.iter().map(|n| entry(n)).collect();
+        assert_eq!(file_type_from_components(&entries), "pdf");
+        assert!(content_pdf_slots(&files[1].bytes).is_empty());
     }
 
     #[test]
