@@ -521,6 +521,10 @@ impl SyncClient {
         // order. Auxiliary `.rm` files (notably `toc.rm`) are excluded here
         // so they never reach the v6 parser.
         let ordered = select_page_entries(&doc_entries, &page_order);
+        let page_modified = content_bytes
+            .as_deref()
+            .map(content_page_modified_ms)
+            .unwrap_or_default();
 
         let mut pages = Vec::with_capacity(ordered.len());
         for (i, e) in ordered.iter().enumerate() {
@@ -546,6 +550,7 @@ impl SyncClient {
                 page_no: i as u32 + 1,
                 hash: e.hash.clone(),
                 blocks,
+                modified_ms: page_uuid_of(&e.id).and_then(|id| page_modified.get(id).copied()),
                 parse_failed,
             });
         }
@@ -1200,6 +1205,10 @@ pub struct PageContent {
     /// key for dedup: same hash ⇒ same content ⇒ never re-extract.
     pub hash: String,
     pub blocks: Vec<crate::v6::Block>,
+    /// The device's per-page edit time (`cPages.pages[].modifed`, epoch ms)
+    /// from `.content`. `None` for legacy `.content` (flat `pages` list) or
+    /// when the entry is missing/unparseable.
+    pub modified_ms: Option<i64>,
     /// True when this page's blob failed to parse as v6 lines-format. The
     /// blob was fetched but couldn't be decoded, so [`blocks`] is empty and
     /// the page is a placeholder: a single bad page never sinks the whole
@@ -1263,6 +1272,32 @@ fn content_page_order(bytes: &[u8]) -> Vec<String> {
             .collect();
     }
     Vec::new()
+}
+
+/// Per-page edit times from a v3 `.content` blob: `cPages.pages[].modifed`
+/// (sic — the device spells it that way), an epoch-ms timestamp the tablet
+/// bumps when that page is edited. Keyed by page uuid. The device writes it
+/// as a string; a bare number is accepted too. Legacy flat `pages` lists and
+/// missing/non-positive values yield no entry.
+pub fn content_page_modified_ms(bytes: &[u8]) -> std::collections::HashMap<String, i64> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return std::collections::HashMap::new();
+    };
+    let Some(pages) = v.pointer("/cPages/pages").and_then(|p| p.as_array()) else {
+        return std::collections::HashMap::new();
+    };
+    pages
+        .iter()
+        .filter_map(|page| {
+            let id = page.get("id")?.as_str()?;
+            let modified = match page.get("modifed")? {
+                serde_json::Value::String(text) => text.trim().parse::<i64>().ok()?,
+                serde_json::Value::Number(n) => n.as_i64()?,
+                _ => return None,
+            };
+            (modified > 0).then(|| (id.to_owned(), modified))
+        })
+        .collect()
 }
 
 /// Pull the tablet's complete display-order PDF page map from `.content`.
@@ -2421,6 +2456,27 @@ mod tests {
     fn content_page_order_reads_legacy_flat_pages() {
         let body = br#"{"pages":["a","b","c"]}"#;
         assert_eq!(content_page_order(body), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn content_page_modified_reads_cpages_timestamps() {
+        let body = br#"{"cPages":{"pages":[
+            {"id":"a","idx":{"value":"ba"},"modifed":"1700000000000"},
+            {"id":"b","idx":{"value":"bb"},"modifed":1700000000001},
+            {"id":"c","idx":{"value":"bc"}},
+            {"id":"d","modifed":"garbage"},
+            {"id":"e","modifed":"0"}
+        ]}}"#;
+        let map = content_page_modified_ms(body);
+        assert_eq!(map.get("a"), Some(&1_700_000_000_000));
+        assert_eq!(map.get("b"), Some(&1_700_000_000_001));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn content_page_modified_is_empty_for_legacy_and_garbage() {
+        assert!(content_page_modified_ms(br#"{"pages":["a","b"]}"#).is_empty());
+        assert!(content_page_modified_ms(b"not json").is_empty());
     }
 
     #[test]

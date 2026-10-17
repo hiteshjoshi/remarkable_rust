@@ -672,7 +672,7 @@ mod tests {
     }
 
     fn page(page_no: u32, blocks: Vec<Block>) -> PageContent {
-        PageContent { page_no, hash: format!("h{page_no}"), blocks, parse_failed: false }
+        PageContent { page_no, hash: format!("h{page_no}"), blocks, modified_ms: None, parse_failed: false }
     }
 
     #[test]
