@@ -256,8 +256,13 @@ pub fn render_page_png(blocks: &[Block]) -> Result<Vec<u8>> {
 /// Oversized pages scale to fit the raster cap, preserving the whole canvas;
 /// pages requiring a scale below 0.35 are refused.
 pub fn render_page_pixmap(blocks: &[Block]) -> Result<tiny_skia::Pixmap> {
-    let svg = crate::render::to_svg(blocks, &crate::render::SvgOptions::default());
-    crate::raster::svg_to_pixmap_fit(&svg)
+    let plan = crate::render::LayoutPlan::new(blocks, crate::render::SvgOptions::default());
+    let (_, _, width, height) = plan.viewport;
+    // Decide against the cheap layout viewport, not the parsed SVG: emitting
+    // and parsing is what costs minutes on a page this tall. See
+    // `reject_unfittable_viewport`.
+    crate::raster::reject_unfittable_viewport(width, height)?;
+    crate::raster::svg_to_pixmap_fit(&plan.to_svg())
 }
 
 // ─── Paragraph extraction ────────────────────────────────────────────
@@ -458,6 +463,38 @@ mod tests {
         assert!(page.width() < 1620 && page.height() < 39508);
         assert!(page.width() as u64 * page.height() as u64 <= 32_000_000);
         assert!(page.data().chunks_exact(4).any(|px| px[0] < 200));
+    }
+
+    #[test]
+    fn render_page_pixmap_refuses_an_unfittable_text_page_without_emitting_it() {
+        // REM-194: a page whose typed-text layout runs hundreds of pages past
+        // the page height is past the 0.35 fit floor, so the raster cap always
+        // refused it — but only after usvg had shaped every glyph, which took
+        // ~49s for 200k characters on a dev machine and far longer on the
+        // container's fraction of a vCPU. The refusal has to come off the
+        // layout viewport instead. 4k paragraphs of 60 chars is ~250k px tall.
+        let md = (0..4_000)
+            .map(|_| "x".repeat(60))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let blocks = text_block(markdown_to_root_text(&md));
+        let plan = crate::render::LayoutPlan::new(&blocks, crate::render::SvgOptions::default());
+        assert!(plan.viewport.3 > 200_000.0, "height {}", plan.viewport.3);
+        drop(plan);
+
+        let started = std::time::Instant::now();
+        let error = render_page_pixmap(&blocks).expect_err("past the 0.35 fit floor");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                crate::classify_raster_error(&error),
+                crate::RasterErrorClass::RasterTooLarge { .. }
+            ),
+            "{error}"
+        );
+        // Two orders of magnitude under the pre-fix cost, so this fails only
+        // if the decision moves back behind SVG emission, never on load.
+        assert!(elapsed.as_secs() < 5, "refused in {elapsed:?}");
     }
 
     #[test]

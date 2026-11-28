@@ -85,6 +85,42 @@ pub fn classify_raster_error(e: &crate::Error) -> RasterErrorClass {
     RasterErrorClass::Other
 }
 
+/// Refuse a page layout the raster cap can never accept, before the SVG is
+/// emitted and parsed. usvg shapes and outlines every glyph of the typed-text
+/// layer while *parsing*, so a page whose text layout runs hundreds of times
+/// past the page height spends minutes and hundreds of MB reaching a size check
+/// that was always going to refuse it — long enough that the Worker's /fetch
+/// call times out with no page emitted and the document never syncs (REM-194).
+/// `width`/`height` are the [`crate::render::LayoutPlan`] viewport in
+/// scene-units, which [`crate::render::to_svg`] writes as the SVG's integer
+/// `width`/`height`, so this sees exactly the dimensions `raster_dimensions`
+/// would. Anything it can't size is passed through for the parse-time checks.
+pub fn reject_unfittable_viewport(width: f32, height: f32) -> Result<()> {
+    let Some((w, h)) = viewport_int_size(width, height) else {
+        return Ok(());
+    };
+    let pixels = w as u64 * h as u64;
+    if pixels <= MAX_RASTER_PIXELS {
+        return Ok(());
+    }
+    if (MAX_RASTER_PIXELS as f64 / pixels as f64).sqrt() < MIN_FIT_SCALE {
+        return Err(raster_too_large(w, h));
+    }
+    Ok(())
+}
+
+/// The integer size usvg derives from the `width="{:.0}"` / `height="{:.0}"`
+/// attributes `emit_svg` writes. `None` for anything not expressible that way.
+fn viewport_int_size(width: f32, height: f32) -> Option<(u32, u32)> {
+    let rounded = |value: f32| -> Option<u32> {
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        format!("{value:.0}").parse().ok()
+    };
+    Some((rounded(width)?, rounded(height)?))
+}
+
 fn raster_too_large(w: u32, h: u32) -> Error {
     let pixels = w as u64 * h as u64;
     Error::Convert(format!(
