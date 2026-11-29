@@ -56,6 +56,9 @@ pub struct PageEntry {
     pub size: u64,
     pub page_no: u32,
     pub rm_filename: String,
+    /// The device's per-page edit time (`cPages.pages[].modifed`, epoch ms).
+    /// `None` for legacy `.content` (flat `pages` list), which is why
+    pub modified_ms: Option<i64>,
 }
 
 const SYNC_HOST: &str = "https://internal.cloud.remarkable.com";
@@ -1429,6 +1432,7 @@ fn plan_manifest_page_entries(
         slots.iter().map(|(uuid, _)| uuid.clone()).collect()
     };
     let ordered = select_page_entries(doc_entries, &page_order);
+    let page_modified = content.map(content_page_modified_ms).unwrap_or_default();
     let mut pages: Vec<PageEntry> = ordered
         .into_iter()
         .enumerate()
@@ -1439,6 +1443,7 @@ fn plan_manifest_page_entries(
             size: entry.size,
             page_no: 0,
             rm_filename: entry.id.clone(),
+            modified_ms: page_uuid_of(&entry.id).and_then(|id| page_modified.get(id).copied()),
         })
         .collect();
 
