@@ -948,6 +948,102 @@ impl SyncClient {
         unreachable!()
     }
 
+    /// Move a document (or an empty folder) to the tablet's trash by
+    /// rewriting one blob: its `.metadata` `parent` becomes `"trash"`. That
+    /// is what the device itself does, so the item lands in Trash and the
+    /// user can restore it. Deliberately NOT `cloud_api::delete_many`, which
+    /// drops the blobs server-side and is unrecoverable.
+    ///
+    /// Same write path as [`Self::upload_bundle`] from the doc index up:
+    /// PUT the new metadata blob, rewrite the doc index, splice it into the
+    /// root index, then swap the root pointer under its generation. Unknown
+    /// metadata fields are preserved — the blob is edited as JSON, never
+    /// re-serialised from our own struct, so firmware fields we don't model
+    /// survive the round trip.
+    pub async fn move_to_trash(&self, doc_id: &str) -> Result<TrashOutcome> {
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let root = self.load_root().await?;
+            let Some(root_entry) = root.entries.iter().find(|entry| entry.id == doc_id) else {
+                return Ok(TrashOutcome::NotFound);
+            };
+
+            let doc_index_name = format!("{doc_id}.docSchema");
+            let doc_body = self.get_blob(&root_entry.hash, &doc_index_name).await?;
+            let (doc_schema, mut doc_entries) = parse_index(&doc_body)?;
+
+            let meta_name = format!("{doc_id}.metadata");
+            let Some(slot) = doc_entries.iter().position(|entry| entry.id == meta_name) else {
+                return Err(Error::InvalidResponse(format!(
+                    "document {doc_id} has no .metadata entry"
+                )));
+            };
+            let meta_bytes = self.get_blob(&doc_entries[slot].hash, &meta_name).await?;
+            let mut meta: serde_json::Value = serde_json::from_slice(&meta_bytes)?;
+            if meta.get("parent").and_then(serde_json::Value::as_str) == Some(TRASH_PARENT) {
+                return Ok(TrashOutcome::AlreadyTrashed);
+            }
+            let Some(fields) = meta.as_object_mut() else {
+                return Err(Error::InvalidResponse(format!(
+                    "document {doc_id} .metadata is not a JSON object"
+                )));
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis().to_string();
+            fields.insert("parent".into(), TRASH_PARENT.into());
+            fields.insert("lastModified".into(), now_ms.into());
+            // The device marks the metadata dirty and bumps its revision on
+            // any metadata edit; mirror both so other clients accept ours.
+            fields.insert("metadatamodified".into(), true.into());
+            let version = fields
+                .get("version")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(1);
+            fields.insert("version".into(), (version.saturating_add(1)).into());
+            let new_meta = serde_json::to_vec_pretty(&meta)?;
+
+            let meta_hash = sha256_hex(&new_meta);
+            self.put_blob(&meta_hash, &new_meta, &meta_name).await?;
+            doc_entries[slot] = IndexEntry {
+                hash: meta_hash,
+                id: meta_name,
+                subfiles: 0,
+                size: new_meta.len() as u64,
+            };
+
+            let new_doc_body = serialize_index(doc_schema, doc_id, &doc_entries, false);
+            let new_doc_hash = hash_index(doc_schema, &doc_entries, &new_doc_body)?;
+            self.put_blob(&new_doc_hash, &new_doc_body, &doc_index_name)
+                .await?;
+
+            let new_root_entries = replace_or_append(
+                root.entries.clone(),
+                IndexEntry {
+                    hash: new_doc_hash,
+                    id: doc_id.to_owned(),
+                    subfiles: doc_entries.len() as u32,
+                    size: doc_entries.iter().map(|entry| entry.size).sum(),
+                },
+            );
+            let root_body = serialize_index(root.schema, ".", &new_root_entries, true);
+            let new_root_hash = hash_index(root.schema, &new_root_entries, &root_body)?;
+            self.put_blob(&new_root_hash, &root_body, "root.docSchema")
+                .await?;
+
+            match self.update_root(&new_root_hash, root.generation).await? {
+                UpdateRootOutcome::Updated { new_generation } => {
+                    return Ok(TrashOutcome::Trashed { new_generation });
+                }
+                UpdateRootOutcome::GenerationRace if attempt + 1 < MAX_ATTEMPTS => continue,
+                UpdateRootOutcome::GenerationRace => {
+                    return Err(Error::Other(
+                        "root generation race after 3 retries — try again".into(),
+                    ));
+                }
+            }
+        }
+        unreachable!()
+    }
+
     /// Find or create a folder through the same sync/v3 bundle upload path
     /// as notebooks. The metadata scan comes first so repeated calls reuse
     /// the live folder instead of creating reMarkable's allowed duplicates.
@@ -1545,6 +1641,20 @@ pub struct UploadResult {
 pub struct CreateFolderResult {
     pub uuid: String,
     pub created: bool,
+}
+
+/// The device's own name for the trash: a document whose metadata `parent`
+/// is this string shows up under Trash and can be restored there.
+pub const TRASH_PARENT: &str = "trash";
+
+/// Result of [`SyncClient::move_to_trash`]. The two no-op cases are outcomes
+/// rather than errors because a caller retrying a trash (queue redelivery,
+/// a replace that already ran) must be able to treat them as success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrashOutcome {
+    Trashed { new_generation: i64 },
+    AlreadyTrashed,
+    NotFound,
 }
 
 /// One file the cloud needs: bytes plus the friendly filename the server
@@ -2862,4 +2972,172 @@ mod tests {
         assert_eq!(pages[2].ordinal, 3);
         assert_eq!(pages[2].page_no, 4);
     }
+
+    /// Like [`mock_sync_server`] but method-aware and recording: any PUT is
+    /// accepted (blob uploads are content-addressed, so the test cannot know
+    /// the hashes in advance) and every request is captured so a test can
+    /// assert what was written.
+    fn recording_sync_server(
+        routes: HashMap<String, (u16, String)>,
+    ) -> (String, Arc<Mutex<Vec<(String, String, String)>>>) {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorder = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let routes = routes.clone();
+                let recorder = Arc::clone(&recorder);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        return;
+                    }
+                    let mut length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if line == "\r\n" => break,
+                            Ok(_) => {
+                                let lower = line.to_ascii_lowercase();
+                                if let Some(value) = lower.strip_prefix("content-length:") {
+                                    length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    if length > 0 && reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    recorder
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((
+                            method.clone(),
+                            path.clone(),
+                            String::from_utf8_lossy(&body).into_owned(),
+                        ));
+                    let (status, response_body) = match (method.as_str(), routes.get(&path)) {
+                        ("PUT", _) if path == "/sync/v3/root" => {
+                            (200, r#"{"hash":"newroot","generation":8}"#.to_string())
+                        }
+                        ("PUT", _) => (200, String::new()),
+                        (_, Some(route)) => route.clone(),
+                        (_, None) => (404, r#"{"message":"file not found"}"#.into()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// v3 index hashes are hex-decoded when a parent index is re-hashed, so
+    /// this fixture uses real-shaped hashes where `mock_library` can get away
+    /// with labels.
+    fn trash_library(parent: &str) -> HashMap<String, (u16, String)> {
+        let doc_index = "aa".repeat(32);
+        let meta_hash = "bb".repeat(32);
+        let content_hash = "cc".repeat(32);
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/sync/v3/root".to_string(),
+            (200, r#"{"hash":"roothash","generation":7}"#.to_string()),
+        );
+        routes.insert(
+            "/sync/v3/files/roothash".to_string(),
+            (200, format!("3\n{doc_index}:80000000:doc-a:2:0\n")),
+        );
+        routes.insert(
+            format!("/sync/v3/files/{doc_index}"),
+            (
+                200,
+                format!(
+                    "3\n{meta_hash}:0:doc-a.metadata:0:1\n{content_hash}:0:doc-a.content:0:1\n"
+                ),
+            ),
+        );
+        routes.insert(
+            format!("/sync/v3/files/{meta_hash}"),
+            (
+                200,
+                format!(
+                    r#"{{"visibleName":"Planner","type":"DocumentType","parent":"{parent}","version":4,"pinned":true,"deviceOnlyField":"keep me"}}"#
+                ),
+            ),
+        );
+        routes
+    }
+
+    #[tokio::test]
+    async fn move_to_trash_reparents_metadata_and_swaps_the_root() {
+        let (base, seen) = recording_sync_server(trash_library("folder-1"));
+        let client = SyncClient::with_base_url("token", base).unwrap();
+
+        let outcome = client.move_to_trash("doc-a").await.unwrap();
+        assert_eq!(outcome, TrashOutcome::Trashed { new_generation: 8 });
+
+        let requests = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let metadata_put = requests
+            .iter()
+            .find(|(method, _, body)| method == "PUT" && body.contains("visibleName"))
+            .expect("the metadata blob should have been uploaded");
+        let written: serde_json::Value = serde_json::from_str(&metadata_put.2).unwrap();
+        assert_eq!(written["parent"], "trash");
+        assert_eq!(written["metadatamodified"], true);
+        assert_eq!(written["version"], 5);
+        // Nothing else about the document changes, including fields we don't
+        // model.
+        assert_eq!(written["visibleName"], "Planner");
+        assert_eq!(written["pinned"], true);
+        assert_eq!(written["deviceOnlyField"], "keep me");
+        assert_ne!(written["lastModified"], serde_json::Value::Null);
+
+        let root_put = requests
+            .iter()
+            .find(|(method, path, _)| method == "PUT" && path == "/sync/v3/root")
+            .expect("the root pointer should have been swapped");
+        assert!(root_put.2.contains("\"generation\":7"));
+    }
+
+    #[tokio::test]
+    async fn move_to_trash_is_a_no_op_for_an_already_trashed_document() {
+        let (base, seen) = recording_sync_server(trash_library("trash"));
+        let client = SyncClient::with_base_url("token", base).unwrap();
+
+        assert_eq!(
+            client.move_to_trash("doc-a").await.unwrap(),
+            TrashOutcome::AlreadyTrashed
+        );
+        let requests = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !requests.iter().any(|(method, _, _)| method == "PUT"),
+            "an already-trashed document must not be written again"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_to_trash_reports_an_unknown_document() {
+        let (base, _) = recording_sync_server(trash_library("folder-1"));
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        assert_eq!(
+            client.move_to_trash("doc-missing").await.unwrap(),
+            TrashOutcome::NotFound
+        );
+    }
+
 }
