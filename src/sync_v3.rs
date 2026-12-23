@@ -898,7 +898,83 @@ impl SyncClient {
             });
         }
 
-        // 3. Up to a few retries on the root-generation race.
+        // 3. Publish the doc index and swap the root pointer.
+        self.publish_document(doc_uuid, doc_entries).await
+    }
+
+    /// Upload a PDF or EPUB as-is — no conversion, so it works on accounts
+    /// without Connect. Mirrors what the official web uploader writes: a
+    /// `.metadata`, a `.content` with `fileType` set, a `.pagedata`, and the
+    /// file itself as `<uuid>.<ext>`, all in one doc index.
+    ///
+    /// `file_type` is both the `.content` fileType and the blob extension:
+    /// `"pdf"` or `"epub"`. The caller validates it.
+    pub async fn upload_raw_document(
+        &self,
+        visible_name: &str,
+        file_type: &str,
+        bytes: &[u8],
+        parent: Option<&str>,
+    ) -> Result<UploadResult> {
+        let doc_uuid = uuid::Uuid::new_v4().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis().to_string();
+
+        let metadata = serde_json::json!({
+            "parent": parent.unwrap_or(""),
+            "pinned": false,
+            "new": false,
+            "source": "",
+            "createdTime": now_ms,
+            "lastModified": now_ms,
+            "type": "DocumentType",
+            "visibleName": visible_name,
+            "lastOpened": "0",
+            "lastOpenedPage": 0,
+        });
+        let content = raw_document_content(file_type, bytes.len(), &now_ms);
+
+        let files = [
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.metadata"),
+                bytes: metadata.to_string().into_bytes(),
+            },
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.content"),
+                bytes: content.to_string().into_bytes(),
+            },
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.pagedata"),
+                bytes: b"Blank\n".to_vec(),
+            },
+            CloudFile {
+                cloud_name: format!("{doc_uuid}.{file_type}"),
+                bytes: bytes.to_vec(),
+            },
+        ];
+
+        let mut doc_entries: Vec<IndexEntry> = Vec::with_capacity(files.len());
+        for f in &files {
+            let hash = sha256_hex(&f.bytes);
+            self.put_blob(&hash, &f.bytes, &f.cloud_name).await?;
+            doc_entries.push(IndexEntry {
+                hash,
+                id: f.cloud_name.clone(),
+                subfiles: 0,
+                size: f.bytes.len() as u64,
+            });
+        }
+
+        self.publish_document(doc_uuid, doc_entries).await
+    }
+
+    /// Shared tail of every new-document upload: PUT the doc index, splice
+    /// it into the root index, swap the root pointer under its generation,
+    /// retrying a few times on the generation race.
+    async fn publish_document(
+        &self,
+        doc_uuid: String,
+        doc_entries: Vec<IndexEntry>,
+    ) -> Result<UploadResult> {
         const MAX_ATTEMPTS: usize = 3;
         for attempt in 0..MAX_ATTEMPTS {
             let root = self.load_root().await?;
@@ -1655,6 +1731,53 @@ pub enum TrashOutcome {
     Trashed { new_generation: i64 },
     AlreadyTrashed,
     NotFound,
+}
+
+/// `.content` for a raw PDF/EPUB in the cPages / formatVersion 2 layout the
+/// current firmware and web viewer expect. The legacy `pages` +
+/// `redirectionPageMap` layout uploads fine but the web viewer 404s on it.
+/// The page count is unknown until the device opens the file; one
+/// placeholder page keeps the schema valid and the device repopulates it.
+fn raw_document_content(file_type: &str, size: usize, now_ms: &str) -> serde_json::Value {
+    let page_uuid = uuid::Uuid::new_v4().to_string();
+    let author_uuid = uuid::Uuid::new_v4().to_string();
+    serde_json::json!({
+        "coverPageNumber": -1,
+        "customZoomCenterX": 0,
+        "customZoomCenterY": 1080,
+        "customZoomOrientation": "portrait",
+        "customZoomPageHeight": 2160,
+        "customZoomPageWidth": 1620,
+        "customZoomScale": 1,
+        "cPages": {
+            "lastOpened": {"timestamp": "1:1", "value": ""},
+            "original": {"timestamp": "0:0", "value": 0},
+            "pages": [{
+                "id": page_uuid,
+                "idx": {"timestamp": "1:1", "value": ""},
+                "modifed": now_ms,
+                "redir": {"timestamp": "1:1", "value": 0},
+                "scrollTime": {"timestamp": "1:1", "value": ""},
+                "template": {"timestamp": "1:1", "value": "Blank"},
+                "verticalScroll": {"timestamp": "1:1", "value": 0}
+            }],
+            "uuids": [{"first": author_uuid, "second": 1}]
+        },
+        "documentMetadata": {},
+        "extraMetadata": {},
+        "fileType": file_type,
+        "fontName": "",
+        "formatVersion": 2,
+        "lineHeight": -1,
+        "orientation": "portrait",
+        "pageCount": 1,
+        "pageTags": [],
+        "sizeInBytes": size.to_string(),
+        "tags": [],
+        "textAlignment": "justify",
+        "textScale": 1,
+        "zoomMode": "bestFit"
+    })
 }
 
 /// One file the cloud needs: bytes plus the friendly filename the server
@@ -3091,7 +3214,9 @@ mod tests {
         let outcome = client.move_to_trash("doc-a").await.unwrap();
         assert_eq!(outcome, TrashOutcome::Trashed { new_generation: 8 });
 
-        let requests = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requests = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let metadata_put = requests
             .iter()
             .find(|(method, _, body)| method == "PUT" && body.contains("visibleName"))
@@ -3123,7 +3248,9 @@ mod tests {
             client.move_to_trash("doc-a").await.unwrap(),
             TrashOutcome::AlreadyTrashed
         );
-        let requests = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requests = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
             !requests.iter().any(|(method, _, _)| method == "PUT"),
             "an already-trashed document must not be written again"
@@ -3140,4 +3267,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raw_document_content_uses_the_cpages_format_version_2_layout() {
+        for file_type in ["pdf", "epub"] {
+            let bytes =
+                serde_json::to_vec(&raw_document_content(file_type, 12345, "1700000000000"))
+                    .unwrap();
+            let content: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(content["formatVersion"], 2);
+            assert_eq!(content["fileType"], file_type);
+            assert_eq!(content["cPages"]["pages"].as_array().unwrap().len(), 1);
+            assert_eq!(content["customZoomPageWidth"], 1620);
+            assert_eq!(content["customZoomPageHeight"], 2160);
+            assert_eq!(content["sizeInBytes"], "12345");
+            assert_eq!(content["cPages"]["pages"][0]["modifed"], "1700000000000");
+            assert!(
+                content.get("pages").is_none(),
+                "legacy layout must not leak in"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_raw_document_puts_four_blobs_then_publishes() {
+        let (base, seen) = recording_sync_server(trash_library("folder-1"));
+        let client = SyncClient::with_base_url("token", base).unwrap();
+        let pdf = b"%PDF-1.4 fake";
+
+        let result = client
+            .upload_raw_document("Paper", "pdf", pdf, Some("folder-1"))
+            .await
+            .unwrap();
+        assert_eq!(result.new_generation, 8);
+
+        let requests = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let puts: Vec<&(String, String, String)> =
+            requests.iter().filter(|(m, _, _)| m == "PUT").collect();
+        // metadata, content, pagedata, pdf, doc index, root index, root pointer
+        assert_eq!(puts.len(), 7, "{puts:#?}");
+        assert!(puts.iter().any(|(_, _, body)| body.as_bytes() == pdf));
+        assert!(puts.iter().any(|(_, _, body)| body == "Blank\n"));
+
+        let metadata: serde_json::Value = puts
+            .iter()
+            .find_map(|(_, _, body)| {
+                serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .filter(|v| v.get("visibleName").is_some())
+            })
+            .expect("metadata blob uploaded");
+        assert_eq!(metadata["visibleName"], "Paper");
+        assert_eq!(metadata["parent"], "folder-1");
+        assert_eq!(metadata["type"], "DocumentType");
+
+        let content: serde_json::Value = puts
+            .iter()
+            .find_map(|(_, _, body)| {
+                serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .filter(|v| v.get("fileType").is_some())
+            })
+            .expect("content blob uploaded");
+        assert_eq!(content["fileType"], "pdf");
+        assert_eq!(content["sizeInBytes"], pdf.len().to_string());
+
+        let doc_index = puts
+            .iter()
+            .find(|(_, _, body)| body.contains(".pdf:0:"))
+            .expect("doc index uploaded");
+        assert_eq!(doc_index.2.lines().count(), 5, "schema line + 4 entries");
+
+        let root_put = requests
+            .iter()
+            .find(|(method, path, _)| method == "PUT" && path == "/sync/v3/root")
+            .expect("root pointer swapped");
+        assert!(root_put.2.contains("\"generation\":7"));
+    }
 }

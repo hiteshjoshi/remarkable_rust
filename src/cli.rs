@@ -83,6 +83,21 @@ pub enum Command {
         rm: Option<PathBuf>,
     },
 
+    /// Upload a PDF or EPUB as-is — no conversion, Connect not required.
+    Send {
+        /// Path to a `.pdf` or `.epub` file.
+        file: PathBuf,
+
+        /// Override the document title (otherwise the file name without extension).
+        #[arg(short, long)]
+        title: Option<String>,
+
+        /// Parent folder UUID; the document lands inside that folder
+        /// instead of at root. Get folder ids from `rr ls --folders`.
+        #[arg(short, long, value_name = "FOLDER_UUID")]
+        parent: Option<String>,
+    },
+
     /// (hidden) Legacy upload path that builds an EPUB locally and asks
     /// the reMarkable cloud to convert it to a native notebook. Kept for
     /// fallback only — the default `push` produces the same result
@@ -198,6 +213,7 @@ pub async fn run() -> Result<()> {
     if let Some(id) = &job_id {
         let kind = match &cli.command {
             Command::Push { .. } => "push",
+            Command::Send { .. } => "send",
             Command::ConnectPush { .. } => "connect-push",
             Command::Mkdir { .. } => "mkdir",
             Command::Rm { .. } => "rm",
@@ -233,6 +249,11 @@ async fn dispatch(command: Command) -> Result<()> {
             parent,
             rm,
         } => handle_push(file, title, device, parent, rm).await,
+        Command::Send {
+            file,
+            title,
+            parent,
+        } => handle_send(file, title, parent).await,
         Command::ConnectPush {
             file,
             title,
@@ -260,20 +281,7 @@ async fn handle_push(
     parent: Option<String>,
     rm_override: Option<PathBuf>,
 ) -> Result<()> {
-    // Validate --parent up front, before any network work: folder ids are
-    // UUIDs (see `rr ls --folders`); anything else would silently produce
-    // a document orphaned under a nonexistent parent.
-    let parent = match parent.as_deref().map(str::trim) {
-        Some(p) => {
-            uuid::Uuid::parse_str(p).map_err(|_| {
-                anyhow::anyhow!(
-                    "--parent '{p}' is not a folder UUID; run `rr ls --folders` to find folder ids"
-                )
-            })?;
-            Some(p.to_owned())
-        }
-        None => None,
-    };
+    let parent = validate_parent(parent)?;
 
     // Token: reuse the same load+refresh path the cloud upload uses; sync v3
     // takes the same bearer.
@@ -359,6 +367,76 @@ async fn handle_push(
         result.new_generation
     );
     Ok(())
+}
+
+/// Validate `--parent` up front, before any network work: folder ids are
+/// UUIDs (see `rr ls --folders`); anything else would silently produce a
+/// document orphaned under a nonexistent parent.
+fn validate_parent(parent: Option<String>) -> Result<Option<String>> {
+    match parent.as_deref().map(str::trim) {
+        Some(p) => {
+            uuid::Uuid::parse_str(p).map_err(|_| {
+                anyhow::anyhow!(
+                    "--parent '{p}' is not a folder UUID; run `rr ls --folders` to find folder ids"
+                )
+            })?;
+            Ok(Some(p.to_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Upload a PDF/EPUB untouched; the wire work is
+/// [`crate::sync_v3::SyncClient::upload_raw_document`].
+async fn handle_send(
+    file: PathBuf,
+    custom_title: Option<String>,
+    parent: Option<String>,
+) -> Result<()> {
+    let parent = validate_parent(parent)?;
+    let file_type = send_file_type(&file)?;
+    let token = ensure_fresh_token().await?;
+
+    let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let title = custom_title
+        .or_else(|| file.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+        .unwrap_or_else(|| "Untitled".into());
+
+    println!("Sending '{title}' ({} bytes, {file_type})...", bytes.len());
+    if let Some(p) = &parent {
+        println!("  parent folder: {p}");
+    }
+
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    let result = client
+        .upload_raw_document(&title, file_type, &bytes, parent.as_deref())
+        .await
+        .map_err(map_rr_err)?;
+    println!(
+        "{} doc {} (root gen {})",
+        "✓".green(),
+        result.doc_id,
+        result.new_generation
+    );
+    Ok(())
+}
+
+/// The `.content` fileType and blob extension for a `send` input, from the
+/// file extension alone — the cloud stores the bytes untouched, so there is
+/// nothing to sniff.
+fn send_file_type(file: &std::path::Path) -> Result<&'static str> {
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => Ok("pdf"),
+        "epub" => Ok("epub"),
+        other => bail!(
+            "unsupported file type '.{other}' — send takes .pdf or .epub (use `rr push` for markdown)"
+        ),
+    }
 }
 
 /// Pull the first markdown H1 as a title, if there is one.
@@ -860,4 +938,42 @@ fn map_rr_err(e: RrError) -> anyhow::Error {
 /// pathway. Kept as a hook for the next iteration.
 pub fn _background_lifecycle_marker() -> ExitCode {
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_file_type_maps_pdf_and_epub_case_insensitively() {
+        assert_eq!(
+            send_file_type(std::path::Path::new("Paper.PDF")).unwrap(),
+            "pdf"
+        );
+        assert_eq!(
+            send_file_type(std::path::Path::new("book.epub")).unwrap(),
+            "epub"
+        );
+    }
+
+    #[test]
+    fn send_file_type_rejects_anything_else() {
+        let err = send_file_type(std::path::Path::new("notes.txt")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported file type '.txt' — send takes .pdf or .epub (use `rr push` for markdown)"
+        );
+        assert!(send_file_type(std::path::Path::new("noext")).is_err());
+    }
+
+    #[test]
+    fn validate_parent_accepts_uuids_and_rejects_names() {
+        let id = "581e3dc3-267f-47a1-9d4e-cad298d85483";
+        assert_eq!(
+            validate_parent(Some(format!(" {id} "))).unwrap().as_deref(),
+            Some(id)
+        );
+        assert_eq!(validate_parent(None).unwrap(), None);
+        assert!(validate_parent(Some("Work".into())).is_err());
+    }
 }
