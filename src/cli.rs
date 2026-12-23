@@ -129,7 +129,7 @@ pub enum Command {
         parent: Option<String>,
     },
 
-    /// Delete a document or folder by id.
+    /// Move a document or folder to trash by id.
     Rm {
         /// The document or folder id (from `rr ls`).
         id: String,
@@ -702,21 +702,27 @@ async fn handle_mkdir(name: String, parent: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Trash through sync/v3, which every paired token can reach; the legacy
+/// `/doc/v2/files` delete needs Connect-tier scopes and 401s on free
+/// accounts. Trashing is also what the device does, so the item stays
+/// restorable from the tablet's Trash.
 async fn handle_rm(id: String) -> Result<()> {
-    let (_cfg, client) = cloud_client().await?;
-    let files = client.list_files(false).await.map_err(map_rr_err)?;
-    let target = files
-        .iter()
-        .find(|f| f.id == id)
-        .with_context(|| format!("no item with id {id}"))?;
-    if target.hash.is_empty() {
-        bail!("server returned no hash for {id}; cannot delete");
+    use crate::sync_v3::TrashOutcome;
+
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    match client.move_to_trash(&id).await.map_err(map_rr_err)? {
+        TrashOutcome::Trashed { new_generation } => {
+            println!(
+                "{} Moved {id} to trash (root gen {new_generation})",
+                "✓".green()
+            );
+        }
+        TrashOutcome::AlreadyTrashed => {
+            println!("{} {id} is already in trash", "✓".green());
+        }
+        TrashOutcome::NotFound => bail!("no item with id {id}"),
     }
-    client
-        .delete_many(std::slice::from_ref(&target.hash))
-        .await
-        .map_err(map_rr_err)?;
-    println!("{} Deleted '{}' ({})", "✓".green(), target.file_name, id);
     Ok(())
 }
 
