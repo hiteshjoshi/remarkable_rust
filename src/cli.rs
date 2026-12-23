@@ -98,6 +98,16 @@ pub enum Command {
         parent: Option<String>,
     },
 
+    /// (hidden) Print one raw blob of a cloud document — for comparing wire
+    /// formats, e.g. the `.content` of a device-made document against ours.
+    #[command(hide = true)]
+    Cat {
+        /// Document id from `rr ls`.
+        id: String,
+        /// Blob suffix: `content`, `metadata`, `pagedata`, `pdf`, or `epub`.
+        blob: String,
+    },
+
     /// (hidden) Legacy upload path that builds an EPUB locally and asks
     /// the reMarkable cloud to convert it to a native notebook. Kept for
     /// fallback only — the default `push` produces the same result
@@ -254,6 +264,7 @@ async fn dispatch(command: Command) -> Result<()> {
             title,
             parent,
         } => handle_send(file, title, parent).await,
+        Command::Cat { id, blob } => handle_cat(id, blob).await,
         Command::ConnectPush {
             file,
             title,
@@ -437,6 +448,14 @@ fn send_file_type(file: &std::path::Path) -> Result<&'static str> {
             "unsupported file type '.{other}' — send takes .pdf or .epub (use `rr push` for markdown)"
         ),
     }
+}
+
+async fn handle_cat(id: String, blob: String) -> Result<()> {
+    let token = ensure_fresh_token().await?;
+    let client = crate::sync_v3::SyncClient::new(token).context("build sync client")?;
+    let bytes = client.cat_blob(&id, &blob).await.map_err(map_rr_err)?;
+    println!("{}", String::from_utf8_lossy(&bytes));
+    Ok(())
 }
 
 /// Pull the first markdown H1 as a title, if there is one.

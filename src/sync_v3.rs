@@ -1120,6 +1120,25 @@ impl SyncClient {
         unreachable!()
     }
 
+    /// Debug aid for `rr cat`: one of a document's blobs by suffix
+    /// (`content`, `metadata`, `pagedata`, `pdf`, `epub`), resolved through
+    /// root index → doc index → blob.
+    pub async fn cat_blob(&self, doc_id: &str, suffix: &str) -> Result<Vec<u8>> {
+        let root = self.load_root().await?;
+        let Some(root_entry) = root.entries.iter().find(|entry| entry.id == doc_id) else {
+            return Err(Error::Other(format!("no item with id {doc_id}")));
+        };
+        let doc_body = self
+            .get_blob(&root_entry.hash, &format!("{doc_id}.docSchema"))
+            .await?;
+        let (_, entries) = parse_index(&doc_body)?;
+        let blob_name = format!("{doc_id}.{suffix}");
+        let Some(entry) = entries.iter().find(|entry| entry.id == blob_name) else {
+            return Err(Error::Other(format!("no .{suffix} blob in {doc_id}")));
+        };
+        self.get_blob(&entry.hash, &entry.id).await
+    }
+
     /// Find or create a folder through the same sync/v3 bundle upload path
     /// as notebooks. The metadata scan comes first so repeated calls reuse
     /// the live folder instead of creating reMarkable's allowed duplicates.
@@ -3344,5 +3363,20 @@ mod tests {
             .find(|(method, path, _)| method == "PUT" && path == "/sync/v3/root")
             .expect("root pointer swapped");
         assert!(root_put.2.contains("\"generation\":7"));
+    }
+
+    #[tokio::test]
+    async fn cat_blob_resolves_a_suffix_through_the_doc_index() {
+        let (base, _) = recording_sync_server(trash_library("folder-1"));
+        let client = SyncClient::with_base_url("token", base).unwrap();
+
+        let bytes = client.cat_blob("doc-a", "metadata").await.unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(meta["visibleName"], "Planner");
+
+        let err = client.cat_blob("doc-a", "pdf").await.unwrap_err();
+        assert!(err.to_string().contains("no .pdf blob"), "{err}");
+        let err = client.cat_blob("doc-missing", "content").await.unwrap_err();
+        assert!(err.to_string().contains("doc-missing"), "{err}");
     }
 }
